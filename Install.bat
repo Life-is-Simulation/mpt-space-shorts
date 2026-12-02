@@ -34,18 +34,33 @@ if not exist "state" mkdir "state"
 if not exist "models" mkdir "models"
 if not exist "assets\sfx" mkdir "assets\sfx"
 
+set "COMPOSE_FILES=-f docker-compose.yml"
+nvidia-smi >nul 2>&1
+if not errorlevel 1 if exist "docker-compose.gpu.yml" (
+    set "COMPOSE_FILES=-f docker-compose.yml -f docker-compose.gpu.yml"
+    echo [OK] NVIDIA GPU detected - building CUDA + NVENC image
+)
+
 echo.
 echo [1/2] Building hardened Docker image (this may take a few minutes on first run)...
-docker compose build
+docker compose build batch-runner
 if errorlevel 1 (
-    echo [ERROR] Docker build failed.
+    echo [ERROR] Docker base image build failed.
     pause
     exit /b 1
+)
+if not "%COMPOSE_FILES%"=="-f docker-compose.yml" (
+    docker compose %COMPOSE_FILES% build
+    if errorlevel 1 (
+        echo [ERROR] Docker GPU build failed.
+        pause
+        exit /b 1
+    )
 )
 
 echo.
 echo [2/2] Running security and patch verification suite...
-docker compose run --rm --no-deps --entrypoint pytest batch-runner -v tests/test_security_and_patches.py
+docker compose %COMPOSE_FILES% run --rm --no-deps --entrypoint pytest batch-runner -v -o cache_dir=/tmp/pytest_cache tests/test_security_and_patches.py
 if errorlevel 1 (
     echo [WARN] Some tests failed. Review output above.
 )

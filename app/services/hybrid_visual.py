@@ -288,6 +288,26 @@ def animate_scene_image(
         fitted_png.unlink(missing_ok=True)
 
 
+def _save_wan_init_png(image_bytes: bytes, dest_png: Path, allowed_root: Path) -> Path:
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise ValueError("Image payload exceeds 25 MB cap")
+    safe_dest = Path(
+        file_security.resolve_path_within_directory(
+            str(allowed_root), str(dest_png), require_file=False
+        )
+    )
+    safe_dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            if img.width * img.height > MAX_IMAGE_PIXELS:
+                raise ValueError("Image pixel count exceeds 50M cap")
+            fitted = ImageOps.fit(img.convert("RGB"), (480, 832), method=Image.Resampling.LANCZOS)
+            fitted.save(safe_dest, format="PNG")
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+        raise ValueError(f"Decoded invalid image bytes: {exc}") from exc
+    return safe_dest
+
+
 def _generate_cloud_scene_clips(
     *,
     prompts: list[str],
@@ -296,12 +316,32 @@ def _generate_cloud_scene_clips(
     clip_duration: int,
     base_seed: int,
     camera_shake: bool,
+    use_wan_i2v: bool = False,
 ) -> list[str]:
     ai_clips: list[str] = []
+    wan_budget = max(0, min(6, int(os.getenv("SD_CPP_WAN_CLIPS_PER_SHORT", "2")))) if use_wan_i2v else 0
     for idx, styled_prompt in enumerate(prompts[:6], start=1):
         try:
             if backend == "cloudflare_flux":
-                img_bytes = generate_cloudflare_flux_image(styled_prompt, seed=base_seed + idx)
+                try:
+                    img_bytes = generate_cloudflare_flux_image(styled_prompt, seed=base_seed + idx)
+                except Exception as cf_exc:
+                    if sd_cpp_provider.resolve_preset_model_path("flux_image") is None:
+                        raise
+                    logger.warning(
+                        redact_secrets(f"Cloudflare FLUX scene {idx} unavailable ({cf_exc}); using local FLUX GPU keyframe.")
+                    )
+                    kf_tmp = out_root / f"local_flux_{idx:02d}_{uuid.uuid4().hex[:6]}.png"
+                    try:
+                        sd_cpp_provider.generate_image_keyframe_with_sd_cpp(
+                            prompt=styled_prompt,
+                            dest_png=kf_tmp,
+                            allowed_root=out_root,
+                            seed=base_seed + idx,
+                        )
+                        img_bytes = kf_tmp.read_bytes()
+                    finally:
+                        kf_tmp.unlink(missing_ok=True)
             elif backend == "nano_banana_paid":
                 img_bytes = generate_nano_banana_paid_image(styled_prompt)
                 if img_bytes is None:
@@ -310,6 +350,31 @@ def _generate_cloud_scene_clips(
                 break
 
             dest_mp4 = out_root / f"ai_{backend}_{idx:02d}_{uuid.uuid4().hex[:6]}.mp4"
+            if idx <= wan_budget:
+                init_png = out_root / f"wan_kf_{idx:02d}_{uuid.uuid4().hex[:6]}.png"
+                try:
+                    safe_kf = _save_wan_init_png(img_bytes, init_png, out_root)
+                    motion_prompt = (
+                        "smooth cinematic space camera drift, subtle glowing nebula motion, "
+                        "gentle lens flare parallax, steady orbital movement, ultra detailed"
+                    )
+                    rendered = sd_cpp_provider.generate_wan_video_with_sd_cpp(
+                        prompt=f"{motion_prompt}, {styled_prompt[:220]}",
+                        dest_mp4=dest_mp4,
+                        allowed_root=out_root,
+                        clip_duration=float(clip_duration),
+                        seed=base_seed + idx,
+                        init_image_path=safe_kf,
+                    )
+                    ai_clips.append(str(rendered))
+                    continue
+                except Exception as wan_exc:
+                    logger.warning(
+                        redact_secrets(f"Wan2.2 I2V scene {idx} fallback to 60fps Ken Burns: {wan_exc}")
+                    )
+                finally:
+                    init_png.unlink(missing_ok=True)
+
             rendered = animate_scene_image(
                 img_bytes,
                 dest_mp4=dest_mp4,
@@ -407,6 +472,10 @@ def download_visual_materials(
             logger.warning("cloudflare_flux configured without CLOUDFLARE_ACCOUNT_ID/TOKEN; falling back to NASA.")
     elif mode == "nano_banana_paid":
         ai_backend = "nano_banana_paid"
+    wan_ready = hasattr(sd_cpp_provider, "is_wan_video_available") and sd_cpp_provider.is_wan_video_available()
+    if mode in ("hybrid", "ai_first") and wan_ready and is_cloudflare_configured():
+        # Fast Cloudflare FLUX keyframes -> local RTX 5070 Wan2.2 I2V (avoids swapping FLUX/Wan in VRAM)
+        ai_backend = "cloudflare_flux"
     elif mode in ("hybrid", "ai_first"):
         if sd_ready:
             ai_backend = "sd_cpp_local"
@@ -437,8 +506,10 @@ def download_visual_materials(
                 clip_duration=clip_sec,
                 base_seed=base_seed,
                 camera_shake=camera_shake,
+                use_wan_i2v=wan_ready,
             )
     elif ai_backend in ("cloudflare_flux", "nano_banana_paid"):
+        use_i2v = wan_ready and ai_backend == "cloudflare_flux"
         ai_clips = _generate_cloud_scene_clips(
             prompts=styled_prompts,
             backend=ai_backend,
@@ -446,7 +517,21 @@ def download_visual_materials(
             clip_duration=clip_sec,
             base_seed=base_seed,
             camera_shake=camera_shake,
+            use_wan_i2v=use_i2v,
         )
+        if use_i2v:
+            ai_backend = "cloudflare_flux+wan2.2_i2v"
+        if not ai_clips and mode in ("hybrid", "ai_first") and sd_ready:
+            logger.info("Cloudflare keyframe path produced 0 clips; falling back to local sd_cpp_local.")
+            ai_backend = "sd_cpp_local"
+            ai_clips = sd_cpp_provider.download_sd_cpp_videos(
+                task_id=task_id,
+                prompts=styled_prompts,
+                output_dir=str(out_root),
+                clip_duration=clip_sec,
+                base_seed=base_seed,
+                camera_shake=camera_shake,
+            )
 
     if mode == "local_only":
         cached = _load_cached_local_clips(out_root) if len(ai_clips) < 5 else []

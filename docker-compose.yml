@@ -12,7 +12,7 @@ x-hardened-common: &hardened-common
     - no-new-privileges:true
   read_only: true
   tmpfs:
-    - /tmp:rw,nosuid,nodev,size=1g
+    - /tmp:rw,nosuid,nodev,size=2g
   volumes:
     - ./storage:/MoneyPrinterTurbo/storage
     - ${YT_DUMP_DIR:-./storage/daily_batches}:/MoneyPrinterTurbo/storage/daily_batches

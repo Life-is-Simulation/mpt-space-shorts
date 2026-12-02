@@ -36,6 +36,11 @@ from app.utils.logging_utils import redact_secrets
 ALLOWED_MODEL_EXTENSIONS = frozenset({".gguf", ".safetensors"})
 FORBIDDEN_MODEL_EXTENSIONS = frozenset({".ckpt", ".pt", ".pth", ".pkl", ".bin"})
 
+DEFAULT_WAN_NEGATIVE_PROMPT = (
+    "static frame, frozen, blurry, low quality, jpeg artifacts, watermark, text, "
+    "subtitle, logo, deformed geometry, oversaturated, morphing artifacts, browser UI, screenshot"
+)
+
 MODEL_PRESETS: dict[str, dict] = {
     "flux_image": {
         "name": "FLUX.1-schnell (Q4_0 GGUF, Apache-2.0)",
@@ -51,9 +56,11 @@ MODEL_PRESETS: dict[str, dict] = {
         "cfg_scale": 1.0,
     },
     "wan_video": {
-        "name": "Wan2.1 / Wan2.2 (GGUF/Safetensors, Apache-2.0)",
+        "name": "Wan2.2 / Wan2.1 (GGUF/Safetensors, Apache-2.0)",
         "mode": "vid_gen",
         "candidates": (
+            "Wan2.2-TI2V-5B-Q4_K_M.gguf",
+            "Wan2.2-TI2V-5B-Q4_0.gguf",
             "wan2.2-t2v-q4_0.gguf",
             "wan2.1-t2v-q4_0.gguf",
             "wan2.1_t2v_1.3B_bf16.safetensors",
@@ -61,9 +68,10 @@ MODEL_PRESETS: dict[str, dict] = {
         ),
         "width": 480,
         "height": 832,
-        "video_frames": 49,
-        "steps": 20,
-        "cfg_scale": 6.0,
+        "video_frames": 33,
+        "steps": 14,
+        "cfg_scale": 5.0,
+        "flow_shift": 3.0,
     },
 }
 
@@ -181,7 +189,9 @@ def resolve_preset_model_path(
 def _validated_optional_component(env_name: str, root: Path, candidates: tuple[str, ...] = ()) -> Path | None:
     val = os.getenv(env_name, "").strip()
     if val:
-        return validate_sd_model_path(val, models_root=root, must_exist=True)
+        validated = validate_sd_model_path(val, models_root=root, must_exist=False)
+        if validated.is_file():
+            return validated
     if root.exists() and root.is_dir():
         for name in candidates:
             cand = root / name
@@ -228,16 +238,58 @@ def is_wan_video_available(models_root: Path | None = None) -> bool:
     return resolve_preset_model_path("wan_video", models_root=root) is not None
 
 
-def resolve_wan_companions(wan_model: Path, models_root: Path | None = None) -> dict[str, Path]:
-    """Locate optional validated companion VAE/T5 weights for Wan2.1/Wan2.2."""
+def resolve_flux_companions(models_root: Path | None = None) -> dict[str, Path]:
+    """Locate optional validated companion VAE/T5/CLIP weights for FLUX.1."""
     root = (models_root or get_models_root()).resolve()
     found: dict[str, Path] = {}
-    vae = _validated_optional_component("SD_CPP_WAN_VAE", root, ("wan_2.1_vae.safetensors", "wan2.1_vae.safetensors"))
+    vae = _validated_optional_component("SD_CPP_VAE", root, ("ae.safetensors",))
     if vae is not None:
         found["--vae"] = vae
-    t5 = _validated_optional_component("SD_CPP_WAN_T5XXL", root, ("umt5-xxl-encoder-Q5_K_M.gguf", "umt5-xxl-encoder.gguf", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"))
+    clip_l = _validated_optional_component("SD_CPP_CLIP_L", root, ("clip_l.safetensors",))
+    if clip_l is not None:
+        found["--clip_l"] = clip_l
+    t5 = _validated_optional_component(
+        "SD_CPP_T5XXL",
+        root,
+        ("t5xxl_fp8_e4m3fn.safetensors", "t5xxl_fp16.safetensors", "t5xxl-q4_0.gguf"),
+    )
     if t5 is not None:
         found["--t5xxl"] = t5
+    return found
+
+
+def resolve_wan_companions(wan_model: Path, models_root: Path | None = None) -> dict[str, Path]:
+    """Locate optional validated companion VAE/umt5-xxl weights for Wan2.1/Wan2.2."""
+    root = (models_root or get_models_root()).resolve()
+    found: dict[str, Path] = {}
+    is_ti2v_5b = "ti2v" in wan_model.name.lower() or "5b" in wan_model.name.lower()
+    vae_candidates = (
+        ("wan2.2_vae.safetensors", "wan_2.1_vae.safetensors", "wan2.1_vae.safetensors")
+        if is_ti2v_5b
+        else ("wan_2.1_vae.safetensors", "wan2.1_vae.safetensors", "wan2.2_vae.safetensors")
+    )
+    vae = _validated_optional_component("SD_CPP_WAN_VAE", root, vae_candidates)
+    if vae is not None:
+        found["--vae"] = vae
+    umt5 = _validated_optional_component(
+        "SD_CPP_UMT5XXL",
+        root,
+        (
+            "umt5-xxl-encoder-Q5_K_M.gguf",
+            "umt5-xxl-encoder-Q4_K_M.gguf",
+            "umt5-xxl-encoder.gguf",
+            "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+            "umt5_xxl_fp16.safetensors",
+        ),
+    )
+    if umt5 is None:
+        umt5 = _validated_optional_component(
+            "SD_CPP_WAN_T5XXL",
+            root,
+            ("umt5-xxl-encoder-Q5_K_M.gguf", "umt5-xxl-encoder.gguf", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"),
+        )
+    if umt5 is not None:
+        found["--t5xxl"] = umt5
     return found
 
 
@@ -350,6 +402,80 @@ class BatchSdServerSession:
         self.shutdown()
         raise TimeoutError("Timed out waiting for ephemeral sd-server readiness.")
 
+    def generate_video(
+        self,
+        *,
+        prompt: str,
+        dest_raw_avi: Path,
+        width: int,
+        height: int,
+        video_frames: int,
+        steps: int,
+        cfg_scale: float,
+        flow_shift: float,
+        seed: int,
+        init_image_path: Path | None = None,
+        timeout_sec: int = 420,
+    ) -> Path:
+        if self._proc is None or self._proc.poll() is not None:
+            raise RuntimeError("Ephemeral sd-server is not running.")
+
+        payload: dict[str, Any] = {
+            "prompt": sanitize_cli_prompt(prompt),
+            "negative_prompt": DEFAULT_WAN_NEGATIVE_PROMPT,
+            "width": int(width),
+            "height": int(height),
+            "video_frames": int(video_frames),
+            "fps": 16,
+            "seed": max(0, int(seed)),
+            "output_format": "avi",
+            "preview": "none",
+            "sample_params": {
+                "sample_method": "euler",
+                "sample_steps": int(steps),
+                "flow_shift": float(flow_shift),
+                "guidance": {"txt_cfg": float(cfg_scale)},
+            },
+            "vae_tiling_params": {"enabled": True},
+        }
+        if init_image_path is not None and init_image_path.is_file():
+            payload["init_image"] = base64.b64encode(init_image_path.read_bytes()).decode("ascii")
+
+        sub_resp = requests.post(f"{self.base_url}/sdcpp/v1/vid_gen", json=payload, timeout=15)
+        try:
+            sub_resp.raise_for_status()
+            job_id = str(sub_resp.json()["id"])
+        finally:
+            sub_resp.close()
+
+        deadline = time.monotonic() + max(60, int(timeout_sec))
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                raise RuntimeError("sd-server terminated unexpectedly while generating video.")
+            poll = requests.get(f"{self.base_url}/sdcpp/v1/jobs/{job_id}", timeout=10)
+            try:
+                poll.raise_for_status()
+                data = poll.json()
+            finally:
+                poll.close()
+            status = str(data.get("status", "")).lower()
+            if status == "completed":
+                b64_vid = ((data.get("result") or {}).get("b64_json") or "").strip()
+                if not b64_vid:
+                    raise RuntimeError(f"sd-server job {job_id} completed without b64_json video payload.")
+                dest_raw_avi.write_bytes(base64.b64decode(b64_vid))
+                return dest_raw_avi
+            if status in ("failed", "cancelled"):
+                err_msg = (data.get("error") or {}).get("message") or status
+                raise RuntimeError(f"sd-server job {job_id} {status}: {err_msg}")
+            time.sleep(1.0)
+
+        try:
+            requests.post(f"{self.base_url}/sdcpp/v1/jobs/{job_id}/cancel", timeout=5).close()
+        except requests.RequestException:
+            pass
+        raise TimeoutError(f"sd-server video job {job_id} timed out after {timeout_sec}s.")
+
     def shutdown(self) -> None:
         global _ACTIVE_WAN_SERVER
         with _ACTIVE_SERVER_LOCK:
@@ -374,6 +500,12 @@ class BatchSdServerSession:
                     except OSError:
                         pass
                 shutil.rmtree(self.output_tmp, ignore_errors=True)
+
+
+def get_active_wan_server() -> BatchSdServerSession | None:
+    """Return active batch-scoped sd-server session if running."""
+    with _ACTIVE_SERVER_LOCK:
+        return _ACTIVE_WAN_SERVER
 
 
 @contextmanager
@@ -424,6 +556,8 @@ def build_sd_cli_args(
     output_path: Path,
     allowed_output_root: Path,
     seed: int,
+    init_image_path: Path | None = None,
+    video_frames: int | None = None,
     models_root: Path | None = None,
 ) -> list[str]:
     """Construct validated, sanitized argument list for `sd-cli` (always shell=False)."""
@@ -446,22 +580,35 @@ def build_sd_cli_args(
         "-H", str(int(preset["height"])),
         "--steps", str(int(preset["steps"])),
         "--cfg-scale", str(float(preset["cfg_scale"])),
+        "--sampling-method", "euler",
         "--seed", str(max(0, int(seed))),
         "-p", safe_prompt,
         "-o", str(safe_out),
     ]
 
     if preset_key == "wan_video":
-        args.extend(["--video-frames", str(int(preset["video_frames"]))])
+        frames = int(video_frames or preset["video_frames"])
+        args.extend([
+            "--video-frames", str(frames),
+            "--flow-shift", str(float(preset.get("flow_shift", 3.0))),
+            "-n", DEFAULT_WAN_NEGATIVE_PROMPT,
+            "--offload-to-cpu",
+            "--vae-tiling",
+        ])
+        if init_image_path is not None:
+            safe_init = Path(
+                file_security.resolve_path_within_directory(
+                    str(allowed_output_root), str(init_image_path), require_file=True
+                )
+            )
+            args.extend(["-i", str(safe_init)])
+        companions = resolve_wan_companions(safe_model, root)
+    else:
+        args.append("--offload-to-cpu")
+        companions = resolve_flux_companions(root)
 
-    for flag, env_key, fallback_names in (
-        ("--vae", "SD_CPP_VAE", ("ae.safetensors",)),
-        ("--t5xxl", "SD_CPP_T5XXL", ("t5xxl_fp8_e4m3fn.safetensors", "t5xxl_fp16.safetensors", "t5xxl-q4_0.gguf")),
-        ("--clip_l", "SD_CPP_CLIP_L", ("clip_l.safetensors",)),
-    ):
-        comp = _validated_optional_component(env_key, root, fallback_names)
-        if comp is not None:
-            args.extend([flag, str(comp)])
+    for flag, comp_path in companions.items():
+        args.extend([flag, str(comp_path)])
 
     threads = os.getenv("SD_CPP_THREADS", "").strip()
     if threads.isdigit() and 1 <= int(threads) <= 128:
@@ -470,20 +617,165 @@ def build_sd_cli_args(
     return args
 
 
+def generate_image_keyframe_with_sd_cpp(
+    *,
+    prompt: str,
+    dest_png: Path,
+    allowed_root: Path,
+    seed: int = 42000,
+    models_root: Path | None = None,
+) -> Path:
+    """Render a vertical 576x1024 FLUX.1-schnell keyframe PNG via local sd-cli."""
+    root = (models_root or get_models_root()).resolve()
+    safe_png = Path(
+        file_security.resolve_path_within_directory(
+            str(allowed_root), str(dest_png), require_file=False
+        )
+    )
+    safe_png.parent.mkdir(parents=True, exist_ok=True)
+    flux_model = resolve_preset_model_path("flux_image", models_root=root)
+    if flux_model is None:
+        raise FileNotFoundError(f"FLUX.1-schnell weight not found in {root}.")
+
+    timeout_sec = max(30, min(600, int(os.getenv("SD_CPP_TIMEOUT_SECONDS", "420"))))
+    cli_args = build_sd_cli_args(
+        preset_key="flux_image",
+        model_path=flux_model,
+        prompt=prompt,
+        output_path=safe_png,
+        allowed_output_root=allowed_root,
+        seed=seed,
+        models_root=root,
+    )
+    res = subprocess.run(
+        cli_args,
+        cwd=str(safe_png.parent),
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(redact_secrets(f"sd-cli FLUX failed ({res.returncode}): {res.stderr.strip()[:400]}"))
+    if not safe_png.exists():
+        raise RuntimeError(f"sd-cli finished without producing {safe_png.name}")
+    return safe_png
+
+
+def generate_wan_video_with_sd_cpp(
+    *,
+    prompt: str,
+    dest_mp4: Path,
+    allowed_root: Path,
+    clip_duration: float = 4.0,
+    seed: int = 42000,
+    init_image_path: Path | None = None,
+    models_root: Path | None = None,
+) -> Path:
+    """
+    Generate a true AI-animated 1080x1920@60fps MP4 clip using Wan2.2 / Wan2.1.
+    Uses the warm batch `sd-server` when running, otherwise falls back to stateless `sd-cli`.
+    """
+    root = (models_root or get_models_root()).resolve()
+    safe_mp4 = Path(
+        file_security.resolve_path_within_directory(
+            str(allowed_root), str(dest_mp4), require_file=False
+        )
+    )
+    safe_mp4.parent.mkdir(parents=True, exist_ok=True)
+
+    wan_model = resolve_preset_model_path("wan_video", models_root=root)
+    if wan_model is None:
+        raise FileNotFoundError(f"Wan2.2/Wan2.1 weight not found in {root}.")
+
+    timeout_sec = max(60, min(1200, int(os.getenv("SD_CPP_TIMEOUT_SECONDS", "420"))))
+    preset = MODEL_PRESETS["wan_video"]
+    target_frames = int(preset["video_frames"])
+    raw_avi = safe_mp4.with_suffix(".avi")
+
+    active_server = get_active_wan_server()
+    generated_via_server = False
+    if active_server is not None:
+        try:
+            active_server.generate_video(
+                prompt=prompt,
+                dest_raw_avi=raw_avi,
+                width=int(preset["width"]),
+                height=int(preset["height"]),
+                video_frames=target_frames,
+                steps=int(preset["steps"]),
+                cfg_scale=float(preset["cfg_scale"]),
+                flow_shift=float(preset.get("flow_shift", 3.0)),
+                seed=seed,
+                init_image_path=init_image_path,
+                timeout_sec=timeout_sec,
+            )
+            generated_via_server = True
+        except Exception as exc:
+            logger.warning(redact_secrets(f"sd-server job failed ({exc}); falling back to sd-cli."))
+
+    try:
+        if not generated_via_server:
+            cli_args = build_sd_cli_args(
+                preset_key="wan_video",
+                model_path=wan_model,
+                prompt=prompt,
+                output_path=raw_avi,
+                allowed_output_root=allowed_root,
+                seed=seed,
+                init_image_path=init_image_path,
+                video_frames=target_frames,
+                models_root=root,
+            )
+            res = subprocess.run(
+                cli_args,
+                cwd=str(safe_mp4.parent),
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(redact_secrets(f"sd-cli Wan failed ({res.returncode}): {res.stderr.strip()[:400]}"))
+            if not raw_avi.exists():
+                raise RuntimeError(f"sd-cli finished without producing {raw_avi.name}")
+
+        slow_factor = max(1.0, min(1.55, float(clip_duration) / 2.05))
+        run_ffmpeg_with_nvenc_fallback(
+            input_args=["-stream_loop", "-1", "-i", raw_avi.name],
+            vf_or_filter=[
+                "-t", f"{float(clip_duration):.2f}",
+                "-vf", (
+                    f"setpts={slow_factor:.3f}*PTS,"
+                    "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,"
+                    "crop=1080:1920,unsharp=3:3:0.35:3:3:0.2,framerate=fps=60,setsar=1"
+                ),
+            ],
+            output_args=["-an", safe_mp4.name],
+            cwd=safe_mp4.parent,
+            timeout=120,
+        )
+        return safe_mp4
+    finally:
+        if raw_avi.exists():
+            raw_avi.unlink(missing_ok=True)
+
+
 def generate_scene_with_sd_cpp(
     *,
     prompt: str,
     dest_mp4: Path,
     allowed_root: Path,
-    clip_duration: int = 5,
+    clip_duration: int = 4,
     seed: int = 42000,
     camera_shake: bool = False,
+    motion_index: int = 0,
     models_root: Path | None = None,
 ) -> Path:
     """
-    Render one vertical 1080x1920@30fps MP4 clip locally via stable-diffusion.cpp.
-    Uses Wan2.1/2.2 native video preset if SD_CPP_VIDEO_ENABLED=true and weight exists;
-    otherwise generates a FLUX.1-schnell keyframe PNG and animates via FFmpeg Ken Burns/shake.
+    Render one vertical 1080x1920@60fps MP4 clip locally via stable-diffusion.cpp.
+    Uses Wan2.2 / Wan2.1 true multi-frame video generation when SD_CPP_VIDEO_ENABLED=true;
+    otherwise generates a FLUX.1-schnell keyframe PNG and animates via varied 60fps Ken Burns motion.
     """
     root = (models_root or get_models_root()).resolve()
     safe_mp4 = Path(
@@ -495,16 +787,24 @@ def generate_scene_with_sd_cpp(
 
     video_enabled = os.getenv("SD_CPP_VIDEO_ENABLED", "false").strip().lower() == "true"
     wan_model = resolve_preset_model_path("wan_video", models_root=root) if video_enabled else None
-    preset_key: Literal["flux_image", "wan_video"] = "wan_video" if wan_model is not None else "flux_image"
-    chosen_model = wan_model or resolve_preset_model_path("flux_image", models_root=root)
+    if wan_model is not None:
+        return generate_wan_video_with_sd_cpp(
+            prompt=prompt,
+            dest_mp4=safe_mp4,
+            allowed_root=allowed_root,
+            clip_duration=float(clip_duration),
+            seed=seed,
+            models_root=root,
+        )
+
+    chosen_model = resolve_preset_model_path("flux_image", models_root=root)
     if chosen_model is None:
         raise FileNotFoundError(f"No validated .gguf or .safetensors preset weights found in {root}.")
 
-    timeout_sec = max(30, min(900, int(os.getenv("SD_CPP_TIMEOUT_SECONDS", "240"))))
-    raw_output = safe_mp4.with_suffix(".avi" if preset_key == "wan_video" else ".png")
-
+    timeout_sec = max(30, min(900, int(os.getenv("SD_CPP_TIMEOUT_SECONDS", "420"))))
+    raw_output = safe_mp4.with_suffix(".png")
     cli_args = build_sd_cli_args(
-        preset_key=preset_key,
+        preset_key="flux_image",
         model_path=chosen_model,
         prompt=prompt,
         output_path=raw_output,
@@ -527,47 +827,34 @@ def generate_scene_with_sd_cpp(
         if not raw_output.exists():
             raise RuntimeError(f"sd-cli finished without producing expected output: {raw_output.name}")
 
-        ffmpeg_bin = utils.get_ffmpeg_binary() or "ffmpeg"
-        if preset_key == "flux_image":
-            frames = max(60, int(clip_duration) * 30)
-            shake_expr = (
-                "scale=1120:1992,crop=1080:1920:x='20+6*sin(t*4.5)':y='36+6*cos(t*3.7)',"
-                if camera_shake
-                else "scale=1080:1920,"
-            )
-            vf = (
-                "scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,"
-                f"zoompan=z='min(zoom+0.0014,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30,"
-                f"{shake_expr}setsar=1"
-            )
-            ff_cmd = [
-                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-loop", "1", "-i", raw_output.name,
-                "-vf", vf,
-                "-t", f"{float(clip_duration):.2f}",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
-                safe_mp4.name,
-            ]
+        dur = max(3, min(int(clip_duration), 8))
+        frames = dur * 60
+        variant = motion_index % 4
+        if variant == 0:
+            zp = f"zoompan=z='min(zoom+0.0008,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
+        elif variant == 1:
+            zp = f"zoompan=z='if(lte(zoom,1.0),1.18,max(1.0,zoom-0.0008))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
+        elif variant == 2:
+            zp = f"zoompan=z='1.12':x='min(iw-iw/zoom,on*0.7)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
         else:
-            ff_cmd = [
-                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-stream_loop", "-1", "-i", raw_output.name,
-                "-t", f"{float(clip_duration):.2f}",
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
-                safe_mp4.name,
-            ]
+            zp = f"zoompan=z='1.12':x='max(0,(iw-iw/zoom)-on*0.7)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
 
-        conv = subprocess.run(
-            ff_cmd,
-            cwd=str(safe_mp4.parent),
-            shell=False,
-            capture_output=True,
-            text=True,
+        shake_crop = (
+            "scale=1120:1992,crop=1080:1920:x='20+6*sin(t*4.5)':y='36+6*cos(t*3.7)',"
+            if camera_shake
+            else ""
+        )
+        vf = (
+            "scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,"
+            f"{zp},{shake_crop}eq=contrast=1.03:saturation=1.06,setsar=1"
+        )
+        run_ffmpeg_with_nvenc_fallback(
+            input_args=["-loop", "1", "-i", raw_output.name],
+            vf_or_filter=["-vf", vf],
+            output_args=["-t", f"{float(clip_duration):.2f}", "-r", "60", "-an", safe_mp4.name],
+            cwd=safe_mp4.parent,
             timeout=120,
         )
-        if conv.returncode != 0:
-            raise RuntimeError(f"FFmpeg normalization of sd-cli output failed: {conv.stderr.strip()}")
         return safe_mp4
     finally:
         if raw_output.exists():
@@ -579,12 +866,12 @@ def download_sd_cpp_videos(
     task_id: str,
     prompts: list[str],
     output_dir: str,
-    clip_duration: int = 5,
+    clip_duration: int = 4,
     base_seed: int = 42000,
     camera_shake: bool = False,
     models_root: Path | None = None,
 ) -> list[str]:
-    """Generate vertical 1080x1920 clips via stable-diffusion.cpp if validated weights exist."""
+    """Generate vertical 1080x1920@60fps clips via stable-diffusion.cpp if validated weights exist."""
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     clips: list[str] = []
@@ -599,6 +886,7 @@ def download_sd_cpp_videos(
                 clip_duration=clip_duration,
                 seed=int(base_seed) + idx,
                 camera_shake=camera_shake,
+                motion_index=idx - 1,
                 models_root=models_root,
             )
             clips.append(str(rendered))

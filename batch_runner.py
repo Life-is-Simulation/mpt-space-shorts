@@ -24,7 +24,7 @@ from faster_whisper import WhisperModel
 from google import genai
 from google.genai import types
 from loguru import logger
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.services import hybrid_visual, nasa_provider, sd_cpp_provider, voice, youtube_uploader
 from app.utils import file_security, utils
@@ -137,6 +137,28 @@ class ShortScript(BaseModel):
     title: str = Field(max_length=55)
     description: str = Field(max_length=450)
     tags: list[str] = Field(min_length=12, max_length=15)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def clamp_title_length(cls, value: object) -> str:
+        text = re.sub(r"\s+", " ", str(value or "")).strip()
+        if len(text) <= 55:
+            return text
+        cut = text[:55].rsplit(" ", 1)[0].strip(" ,;:-")
+        return cut if len(cut) >= 10 else text[:55].strip()
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def normalize_tags(cls, value: object) -> list[str]:
+        raw = [str(t).strip() for t in (value if isinstance(value, list) else []) if str(t).strip()]
+        seen: dict[str, str] = {}
+        for item in raw:
+            seen.setdefault(item.lower(), item)
+        for fallback in ("Space", "Astrophysics", "NASA", "Cosmos", "Astronomy", "Shorts", "Universe", "Science"):
+            if len(seen) >= 12:
+                break
+            seen.setdefault(fallback.lower(), fallback)
+        return list(seen.values())[:15]
 
     @model_validator(mode="after")
     def validate_compliance(self) -> "ShortScript":
@@ -328,7 +350,7 @@ def _generate_batch_with_groq(system_prompt: str, user_prompt: str) -> DailyBatc
                         ],
                         "response_format": rf,
                         "temperature": 0.7,
-                        "max_tokens": 8192,
+                        "max_tokens": 6000,
                     },
                     headers={
                         "Authorization": f"Bearer {api_key}",
@@ -377,6 +399,54 @@ def _generate_batch_with_gemini(system_prompt: str, user_prompt: str) -> DailyBa
             last_err = exc
             logger.warning(redact_secrets(f"Gemini model '{model_id}' attempt failed: {exc}"))
     raise RuntimeError(redact_secrets(f"Gemini batch generation failed: {last_err}"))
+
+
+def _generate_batch_with_cloudflare(system_prompt: str, user_prompt: str) -> DailyBatch:
+    acct = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    if not acct or not token:
+        raise RuntimeError("CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN is missing.")
+    model = (
+        os.getenv("CLOUDFLARE_TEXT_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast").strip()
+        or "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    )
+    endpoint = nasa_provider.validate_nasa_url(
+        f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}"
+    )
+    schema_hint = json.dumps(DailyBatch.model_json_schema(), ensure_ascii=False)
+    resp = nasa_provider.safe_visual_request(
+        "POST",
+        endpoint,
+        json_payload={
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": (
+                        f"{user_prompt}\n\n"
+                        "CRITICAL: Return strictly a raw JSON object (no markdown fences) matching DailyBatch, "
+                        "with EXACTLY 5 objects in 'shorts' (video_index 1..5).\n\n"
+                        f"Required JSON Schema:\n{schema_hint}"
+                    ),
+                },
+            ],
+            "max_tokens": 8192,
+            "temperature": 0.7,
+        },
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        timeout=(15, 180),
+    )
+    try:
+        payload = resp.json()
+    finally:
+        resp.close()
+    raw = (payload.get("result") or {}).get("response")
+    if isinstance(raw, dict):
+        return DailyBatch.model_validate(raw)
+    return DailyBatch.model_validate_json(_extract_json_payload(str(raw or "")))
 
 
 def _generate_batch_with_ollama(system_prompt: str, user_prompt: str) -> DailyBatch:
@@ -446,17 +516,20 @@ def generate_daily_batch(
     preferred = os.getenv("LLM_PROVIDER", "groq").strip().lower() or "groq"
     order: list[str]
     if preferred == "ollama":
-        order = ["ollama", "groq", "gemini"]
+        order = ["ollama", "groq", "gemini", "cloudflare"]
     elif preferred == "gemini":
-        order = ["gemini", "groq"]
+        order = ["gemini", "groq", "cloudflare"]
+    elif preferred == "cloudflare":
+        order = ["cloudflare", "groq", "gemini"]
     else:
-        order = ["groq", "gemini"]
+        order = ["groq", "gemini", "cloudflare"]
     if os.getenv("OLLAMA_FALLBACK_ENABLED", "false").strip().lower() == "true" and "ollama" not in order:
         order.append("ollama")
 
     runners = {
         "groq": _generate_batch_with_groq,
         "gemini": _generate_batch_with_gemini,
+        "cloudflare": _generate_batch_with_cloudflare,
         "ollama": _generate_batch_with_ollama,
     }
     errors: list[str] = []
@@ -727,14 +800,17 @@ def render_short_mp4(
         inputs.extend(["-i", voice_path.name, "-stream_loop", "-1", "-i", sfx_path.name])
 
         transitions = ("fadeblack", "wipeleft", "smoothup", "radial", "slideright", "circleopen", "wipeup")
-        filter_parts: list[str] = []
+        filter_parts: list[str] = [
+            f"[{i}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=60,format=yuv420p,setsar=1,settb=AVTB[v{i}]"
+            for i in range(len(clip_paths))
+        ]
         offset = float(durations[0]) - fade_sec
-        prev_label = "0:v"
+        prev_label = "v0"
         for i in range(1, len(clip_paths)):
             out_label = f"xf{i}"
             trans_name = transitions[(i - 1) % len(transitions)]
             filter_parts.append(
-                f"[{prev_label}][{i}:v]xfade=transition={trans_name}:duration={fade_sec:.2f}:offset={max(0.5, offset):.2f}[{out_label}]"
+                f"[{prev_label}][v{i}]xfade=transition={trans_name}:duration={fade_sec:.2f}:offset={max(0.5, offset):.2f}[{out_label}]"
             )
             prev_label = out_label
             offset += float(durations[i]) - fade_sec
@@ -765,7 +841,7 @@ def render_short_mp4(
     concat_txt.write_text("\n".join(f"file '{p.name}'" for p in clip_paths) + "\n", encoding="utf-8")
 
     filter_single = (
-        f"[0:v]eq=contrast=1.04:saturation=1.08,ass={ass_path.name}[vout];"
+        f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=60,format=yuv420p,setsar=1,eq=contrast=1.04:saturation=1.08,ass={ass_path.name}[vout];"
         "[1:a]aresample=48000,asplit=2[vo_mix][vo_sc];"
         "[2:a]aresample=48000,volume=0.35[sfx_raw];"
         "[sfx_raw][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[sfx_ducked];"

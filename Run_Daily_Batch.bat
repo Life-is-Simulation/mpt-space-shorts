@@ -14,7 +14,13 @@ if not exist "state" mkdir "state"
 if not exist "models" mkdir "models"
 if not exist "assets\sfx" mkdir "assets\sfx"
 
-docker compose run --rm --service-ports batch-runner
+set "COMPOSE_FILES=-f docker-compose.yml"
+nvidia-smi >nul 2>&1
+if not errorlevel 1 if exist "docker-compose.gpu.yml" (
+    set "COMPOSE_FILES=-f docker-compose.yml -f docker-compose.gpu.yml"
+)
+
+docker compose %COMPOSE_FILES% run --rm --service-ports batch-runner
 if errorlevel 1 (
     echo.
     echo Batch runner exited with an error. Check logs above.
