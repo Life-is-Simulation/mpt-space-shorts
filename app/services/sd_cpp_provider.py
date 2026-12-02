@@ -197,6 +197,10 @@ def is_sd_cpp_available(models_root: Path | None = None) -> bool:
     if flux_path is None:
         return False
     if "flux" in flux_path.name.lower():
+        allow_cpu_flux = os.getenv("SD_CPP_ALLOW_CPU_FLUX", "false").strip().lower() == "true"
+        has_gpu = bool(shutil.which("nvidia-smi") or Path("/dev/nvidia0").exists())
+        if not has_gpu and not allow_cpu_flux:
+            return False
         has_vae = _validated_optional_component("SD_CPP_VAE", root, ("ae.safetensors",)) is not None
         has_t5 = _validated_optional_component(
             "SD_CPP_T5XXL",

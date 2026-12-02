@@ -166,8 +166,6 @@ def generate_cloudflare_flux_image(prompt: str, seed: int | None = None) -> byte
         "prompt": prompt,
         "steps": 4,
     }
-    if seed is not None:
-        payload["seed"] = int(seed)
 
     resp = nasa_provider.safe_visual_request(
         "POST",
