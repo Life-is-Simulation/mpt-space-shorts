@@ -809,6 +809,7 @@ def run_batch(
             style_bible=short.style_bible,
             base_seed=42000 + short.seed_offset,
             camera_shake=(short.sfx_mood in ("explosion", "riser")),
+            prefer_ai_only=(short.genre == "Hard Sci-Fi" or short.visual_source_mix == "ai_heavy_anime"),
         )
         clip_paths = [Path(c) for c in vis_result.clip_paths]
         sfx_path = resolve_sfx_bed(short.sfx_mood, video_dir)

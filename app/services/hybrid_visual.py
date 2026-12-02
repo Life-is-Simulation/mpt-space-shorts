@@ -39,6 +39,7 @@ _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 SUPPORTED_VISUAL_MODES = frozenset(
     {
         "hybrid",
+        "ai_first",
         "local_only",
         "nasa_only",
         "sd_cpp_local",
@@ -367,10 +368,12 @@ def download_visual_materials(
     style_bible: str = "",
     base_seed: int = 42000,
     camera_shake: bool = False,
+    prefer_ai_only: bool = False,
 ) -> VisualBatchResult:
     """
     Orchestrate visuals for VISUAL_MODE:
-    - hybrid (default): sd_cpp_local (or cloudflare_flux if no .gguf/.safetensors model is present) + NASA
+    - hybrid (default): AI-first creative scenes (sd_cpp_local or cloudflare_flux) + optional fresh NASA clips
+    - ai_first: custom AI scenes only (uses NASA only as a fallback if < 4 AI scenes succeed)
     - local_only: 100% offline (sd_cpp_local + cached local assets)
     - nasa_only: public-domain NASA footage only
     """
@@ -409,13 +412,13 @@ def download_visual_materials(
             logger.warning("cloudflare_flux configured without CLOUDFLARE_ACCOUNT_ID/TOKEN; falling back to NASA.")
     elif mode == "nano_banana_paid":
         ai_backend = "nano_banana_paid"
-    elif mode == "hybrid":
+    elif mode in ("hybrid", "ai_first"):
         if sd_ready:
             ai_backend = "sd_cpp_local"
         elif is_cloudflare_configured():
             ai_backend = "cloudflare_flux"
         else:
-            logger.info("hybrid mode: no local .gguf weights or Cloudflare token set; falling back cleanly to NASA footage.")
+            logger.info(f"{mode} mode: no complete local weights or Cloudflare token set; falling back cleanly to NASA footage.")
 
     ai_clips: list[str] = []
     if ai_backend == "sd_cpp_local":
@@ -427,7 +430,7 @@ def download_visual_materials(
             base_seed=base_seed,
             camera_shake=camera_shake,
         )
-        if not ai_clips and mode == "hybrid" and is_cloudflare_configured():
+        if not ai_clips and mode in ("hybrid", "ai_first") and is_cloudflare_configured():
             logger.info(
                 "sd_cpp_local produced 0 clips; falling back automatically to cloudflare_flux animated scenes."
             )
@@ -461,10 +464,18 @@ def download_visual_materials(
             provider_used=label,
         )
 
-    need_nasa = mode in ("hybrid", "nasa_only") or len(ai_clips) < 3
+    if mode == "nasa_only":
+        need_nasa = True
+    elif mode == "ai_first" or (prefer_ai_only and len(ai_clips) >= 4):
+        need_nasa = len(ai_clips) < 4
+    elif mode == "hybrid":
+        need_nasa = len(ai_clips) < 5
+    else:
+        need_nasa = len(ai_clips) < 3
+
     nasa_clips: list[str] = []
     if need_nasa:
-        target_dur = max(12.0, audio_duration * 0.55) if (mode == "hybrid" and ai_clips) else audio_duration
+        target_dur = max(10.0, audio_duration * 0.35) if (mode == "hybrid" and ai_clips) else audio_duration
         nasa_clips = nasa_provider.download_nasa_videos(
             task_id=task_id,
             search_terms=search_terms,
