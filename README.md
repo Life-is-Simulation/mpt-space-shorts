@@ -53,29 +53,36 @@ Every container and service is locked down (see [PATCHES.md](./PATCHES.md) for f
 
 ---
 
-## 🚀 Quick Start
+## 🚀 One-Click Installation
 
-1. **Configure environment:**
-   ```bash
-   cp .env.example .env
-   ```
-   Fill in `GROQ_API_KEY` (and optionally `GEMINI_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and `MPT_API_TOKEN`).
-   *(Never commit `.env`, `config.toml`, `state/`, or `storage/` — all are ignored in `.gitignore`.)*
+### Windows
+```powershell
+git clone https://github.com/Life-is-Simulation/mpt-space-shorts.git
+cd mpt-space-shorts
+.\Install.bat
+```
 
-2. **Build & run a dry check:**
+### Linux / macOS
+```bash
+git clone https://github.com/Life-is-Simulation/mpt-space-shorts.git
+cd mpt-space-shorts
+chmod +x install.sh && ./install.sh
+```
+
+Then open `.env` and add your free `GROQ_API_KEY` (and optional `GEMINI_API_KEY` / `CLOUDFLARE_API_TOKEN`), and double-click `Run_Daily_Batch.bat` (or `docker compose run --rm --service-ports batch-runner`).
+*(Never commit `.env`, `config.toml`, `state/`, or `storage/` — all are ignored in `.gitignore`.)*
+
+### Manual Commands
+
+1. **Dry-run check (no rendering/uploading):**
    ```bash
-   docker compose build
    docker compose run --rm --no-deps batch-runner python batch_runner.py --dry-run
    ```
-
-3. **Run the daily batch (or double-click `Run_Daily_Batch.bat` on Windows):**
+2. **Run daily 5-Short batch (with `--catchup` for missed days):**
    ```bash
-   docker compose run --rm --service-ports batch-runner
+   docker compose run --rm --service-ports batch-runner python batch_runner.py --catchup
    ```
-   - Set `UPLOAD_TO_YOUTUBE=false` (default) to render locally first, or `true` with `state/client_secrets.json` to upload & schedule automatically.
-   - Use `--catchup` to recover any missed days automatically.
-
-4. **Run the security & patch test suite:**
+3. **Run the security & patch test suite:**
    ```bash
    docker compose run --rm --no-deps --entrypoint pytest batch-runner -v tests/test_security_and_patches.py
    ```
@@ -120,10 +127,11 @@ Huge thanks to the creators and open-source teams whose work makes a **$0/month*
 
 ## 💖 Support / Donations
 
-If this project saved you time or helped launch your automated channel, consider supporting future open-source hardening & tools:
+If this project saved you time or helped launch your automated channel, consider supporting future open-source hardening & tools.
+*(Replace `<YOUR_*_ADDRESS>` below in both the address column and `data=...` QR URL — GitHub automatically renders the updated QR code inside each dropdown.)*
 
-| Network | Badge | Address |
-| :--- | :---: | :--- |
-| **Ethereum (ETH)** | ![ETH](https://img.shields.io/badge/ETH-Ethereum-3C3C3D?style=for-the-badge&logo=ethereum&logoColor=white) | `<YOUR_ETH_ADDRESS>` |
-| **Monero (XMR)** | ![XMR](https://img.shields.io/badge/XMR-Monero-FF6600?style=for-the-badge&logo=monero&logoColor=white) | `<YOUR_XMR_ADDRESS>` |
-| **Bitcoin (BTC)** | ![BTC](https://img.shields.io/badge/BTC-Bitcoin-F7931A?style=for-the-badge&logo=bitcoin&logoColor=white) | `<YOUR_BTC_ADDRESS>` |
+| Network | Badge | Address | QR Code |
+| :--- | :---: | :--- | :--- |
+| **Ethereum (ETH)** | ![ETH](https://img.shields.io/badge/ETH-Ethereum-3C3C3D?style=for-the-badge&logo=ethereum&logoColor=white) | `<YOUR_ETH_ADDRESS>` | <details><summary>Show QR</summary><img src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=ethereum:<YOUR_ETH_ADDRESS>" alt="ETH QR" /></details> |
+| **Monero (XMR)** | ![XMR](https://img.shields.io/badge/XMR-Monero-FF6600?style=for-the-badge&logo=monero&logoColor=white) | `<YOUR_XMR_ADDRESS>` | <details><summary>Show QR</summary><img src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=monero:<YOUR_XMR_ADDRESS>" alt="XMR QR" /></details> |
+| **Bitcoin (BTC)** | ![BTC](https://img.shields.io/badge/BTC-Bitcoin-F7931A?style=for-the-badge&logo=bitcoin&logoColor=white) | `<YOUR_BTC_ADDRESS>` | <details><summary>Show QR</summary><img src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=bitcoin:<YOUR_BTC_ADDRESS>" alt="BTC QR" /></details> |
