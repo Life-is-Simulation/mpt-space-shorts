@@ -678,13 +678,15 @@ def render_short_mp4(
         sfx_idx = len(clip_paths) + 1
         inputs.extend(["-i", voice_path.name, "-stream_loop", "-1", "-i", sfx_path.name])
 
+        transitions = ("fadeblack", "wipeleft", "smoothup", "radial", "slideright", "circleopen", "wipeup")
         filter_parts: list[str] = []
         offset = float(durations[0]) - fade_sec
         prev_label = "0:v"
         for i in range(1, len(clip_paths)):
             out_label = f"xf{i}"
+            trans_name = transitions[(i - 1) % len(transitions)]
             filter_parts.append(
-                f"[{prev_label}][{i}:v]xfade=transition=fade:duration={fade_sec:.2f}:offset={max(0.5, offset):.2f}[{out_label}]"
+                f"[{prev_label}][{i}:v]xfade=transition={trans_name}:duration={fade_sec:.2f}:offset={max(0.5, offset):.2f}[{out_label}]"
             )
             prev_label = out_label
             offset += float(durations[i]) - fade_sec

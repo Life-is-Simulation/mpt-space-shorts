@@ -11,7 +11,9 @@ Security guardrails:
 
 from __future__ import annotations
 
+import json
 import os
+import random
 import re
 import subprocess
 import uuid
@@ -288,14 +290,63 @@ def _expand_queries(search_terms: Iterable[str]) -> list[str]:
     return expanded
 
 
-def _normalize_clip_vertical_1080x1920(src_path: Path, dst_mp4: Path, clip_duration: float = 5.0) -> Path:
-    """Scale and crop a NASA video or image to 1080x1920@30fps using shell=False FFmpeg."""
+def _used_nasa_history_path() -> Path | None:
+    """Resolve optional persistent used-asset registry inside state/ safely."""
+    raw = os.getenv("NASA_STATE_DIR", "/MoneyPrinterTurbo/state").strip()
+    if not raw:
+        return None
+    root = Path(raw).resolve()
+    if not root.exists():
+        return None
+    return Path(
+        file_security.resolve_path_within_directory(
+            str(root), str(root / "used_nasa_ids.json"), require_file=False
+        )
+    )
+
+
+def _load_used_nasa_ids(history_file: Path | None) -> list[str]:
+    if history_file is None or not history_file.exists():
+        return []
+    try:
+        data = json.loads(history_file.read_text(encoding="utf-8"))
+        return [str(x) for x in data if isinstance(x, str)] if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def _save_used_nasa_ids(history_file: Path | None, used_ids: list[str]) -> None:
+    if history_file is None:
+        return
+    try:
+        history_file.write_text(json.dumps(used_ids[-600:], indent=2), encoding="utf-8")
+    except OSError as exc:
+        logger.warning(f"Could not persist NASA asset history: {exc}")
+
+
+def _normalize_clip_vertical_1080x1920(
+    src_path: Path,
+    dst_mp4: Path,
+    clip_duration: float = 5.0,
+    motion_index: int = 0,
+) -> Path:
+    """Scale and crop a NASA video or image to 1080x1920@30fps with varied motion."""
     ffmpeg_bin = utils.get_ffmpeg_binary() or "ffmpeg"
     ext = src_path.suffix.lower()
     work_dir = dst_mp4.parent
 
     if ext in (".jpg", ".jpeg", ".png"):
         frames = max(30, int(round(clip_duration * 30)))
+        motion_variant = motion_index % 4
+        if motion_variant == 0:
+            zp = f"zoompan=z='min(zoom+0.0015,1.20)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+        elif motion_variant == 1:
+            zp = f"zoompan=z='if(lte(zoom,1.0),1.20,max(1.0,zoom-0.0015))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+        elif motion_variant == 2:
+            zp = f"zoompan=z='1.12':x='min(iw-iw/zoom,on*1.4)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+        else:
+            zp = f"zoompan=z='1.12':x='max(0,(iw-iw/zoom)-on*1.4)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -308,7 +359,7 @@ def _normalize_clip_vertical_1080x1920(src_path: Path, dst_mp4: Path, clip_durat
             (
                 "scale=1280:2276:force_original_aspect_ratio=increase,"
                 "crop=1280:2276,"
-                f"zoompan=z='min(zoom+0.0014,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30,"
+                f"{zp},"
                 "setsar=1"
             ),
             "-t",
@@ -356,13 +407,59 @@ def download_nasa_videos(
     audio_duration: float = 45.0,
     max_clip_duration: int = 6,
 ) -> list[str]:
-    """Search NASA Image & Video Library, download safely, and normalize clips to 1080x1920@30fps."""
+    """Search NASA Image & Video Library, skip previously used assets, and normalize to 1080x1920@30fps."""
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     needed_clips = max(5, int((audio_duration or 45.0) // max(3, max_clip_duration)) + 1)
 
+    history_file = _used_nasa_history_path()
+    persisted_list = _load_used_nasa_ids(history_file)
+    previously_used: set[str] = set(persisted_list)
+
     clips: list[str] = []
     seen_ids: set[str] = set()
+    deferred_reusable: list[tuple[str, dict]] = []
+
+    def _try_download_item(raw_id: str, item: dict) -> bool:
+        safe_id = _sanitize_token(raw_id)
+        video_url, image_url = _extract_nasa_asset_urls(raw_id)
+        if not image_url:
+            for link in item.get("links") or []:
+                href = link.get("href") if isinstance(link, dict) else None
+                if isinstance(href, str):
+                    try:
+                        image_url = validate_nasa_url(href)
+                        break
+                    except SSRFError:
+                        continue
+
+        chosen_url = video_url or image_url
+        if not chosen_url:
+            return False
+
+        ext = Path(urlparse(chosen_url).path).suffix.lower()
+        if ext not in (".mp4", ".jpg", ".jpeg", ".png"):
+            ext = ".mp4" if video_url else ".jpg"
+
+        raw_dest = out_root / f"raw_{len(clips) + 1:02d}_{safe_id}{ext}"
+        norm_dest = out_root / f"nasa_{len(clips) + 1:02d}_{safe_id}.mp4"
+        try:
+            downloaded = safe_download_nasa_file(chosen_url, raw_dest, out_root)
+            _normalize_clip_vertical_1080x1920(
+                downloaded,
+                norm_dest,
+                clip_duration=float(max(4, min(max_clip_duration, 6))),
+                motion_index=len(clips),
+            )
+            clips.append(str(norm_dest))
+            persisted_list.append(raw_id)
+            return True
+        except Exception as exc:
+            logger.warning(f"Skipping NASA asset {chosen_url}: {exc}")
+            return False
+        finally:
+            if raw_dest.exists():
+                raw_dest.unlink(missing_ok=True)
 
     for query in _expand_queries(search_terms):
         if len(clips) >= needed_clips:
@@ -370,14 +467,15 @@ def download_nasa_videos(
         try:
             resp = safe_nasa_get(
                 NASA_SEARCH_ENDPOINT,
-                params={"q": query, "media_type": "video,image", "page_size": 8},
+                params={"q": query, "media_type": "video,image", "page_size": 25},
             )
-            items = resp.json().get("collection", {}).get("items", [])
+            items = list(resp.json().get("collection", {}).get("items", []))
             resp.close()
         except Exception as exc:
             logger.warning(f"NASA search failed for '{query}': {exc}")
             continue
 
+        random.Random(f"{task_id}:{query}").shuffle(items)
         for item in items:
             if len(clips) >= needed_clips:
                 break
@@ -386,41 +484,15 @@ def download_nasa_videos(
             if not raw_id or raw_id in seen_ids:
                 continue
             seen_ids.add(raw_id)
-            safe_id = _sanitize_token(raw_id)
-
-            video_url, image_url = _extract_nasa_asset_urls(raw_id)
-            if not image_url:
-                for link in item.get("links") or []:
-                    href = link.get("href") if isinstance(link, dict) else None
-                    if isinstance(href, str):
-                        try:
-                            image_url = validate_nasa_url(href)
-                            break
-                        except SSRFError:
-                            continue
-
-            chosen_url = video_url or image_url
-            if not chosen_url:
+            if raw_id in previously_used:
+                deferred_reusable.append((raw_id, item))
                 continue
+            _try_download_item(raw_id, item)
 
-            ext = Path(urlparse(chosen_url).path).suffix.lower()
-            if ext not in (".mp4", ".jpg", ".jpeg", ".png"):
-                ext = ".mp4" if video_url else ".jpg"
+    for raw_id, item in deferred_reusable:
+        if len(clips) >= needed_clips:
+            break
+        _try_download_item(raw_id, item)
 
-            raw_dest = out_root / f"raw_{len(clips) + 1:02d}_{safe_id}{ext}"
-            norm_dest = out_root / f"nasa_{len(clips) + 1:02d}_{safe_id}.mp4"
-            try:
-                downloaded = safe_download_nasa_file(chosen_url, raw_dest, out_root)
-                _normalize_clip_vertical_1080x1920(
-                    downloaded,
-                    norm_dest,
-                    clip_duration=float(max(4, min(max_clip_duration, 6))),
-                )
-                clips.append(str(norm_dest))
-            except Exception as exc:
-                logger.warning(f"Skipping NASA asset {chosen_url}: {exc}")
-            finally:
-                if raw_dest.exists():
-                    raw_dest.unlink(missing_ok=True)
-
+    _save_used_nasa_ids(history_file, persisted_list)
     return clips

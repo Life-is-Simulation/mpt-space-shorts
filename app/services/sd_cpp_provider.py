@@ -171,24 +171,41 @@ def resolve_preset_model_path(
     return None
 
 
+def _validated_optional_component(env_name: str, root: Path, candidates: tuple[str, ...] = ()) -> Path | None:
+    val = os.getenv(env_name, "").strip()
+    if val:
+        return validate_sd_model_path(val, models_root=root, must_exist=True)
+    if root.exists() and root.is_dir():
+        for name in candidates:
+            cand = root / name
+            if cand.is_file():
+                return validate_sd_model_path(cand, models_root=root, must_exist=True)
+    return None
+
+
 def is_sd_cpp_available(models_root: Path | None = None) -> bool:
-    """Return True if compiled sd-cli exists and at least one validated image/video weight is mounted."""
+    """Return True if compiled sd-cli exists and required preset + companion weights are mounted."""
     try:
         resolve_sd_cli_binary()
     except FileNotFoundError:
         return False
+    root = (models_root or get_models_root()).resolve()
     video_enabled = os.getenv("SD_CPP_VIDEO_ENABLED", "false").strip().lower() == "true"
-    if video_enabled and resolve_preset_model_path("wan_video", models_root=models_root) is not None:
+    if video_enabled and resolve_preset_model_path("wan_video", models_root=root) is not None:
         return True
-    return resolve_preset_model_path("flux_image", models_root=models_root) is not None
-
-
-def _validated_optional_component(env_name: str, root: Path) -> Path | None:
-    val = os.getenv(env_name, "").strip()
-    if not val:
-        return None
-    validated = validate_sd_model_path(val, models_root=root, must_exist=True)
-    return validated
+    flux_path = resolve_preset_model_path("flux_image", models_root=root)
+    if flux_path is None:
+        return False
+    if "flux" in flux_path.name.lower():
+        has_vae = _validated_optional_component("SD_CPP_VAE", root, ("ae.safetensors",)) is not None
+        has_t5 = _validated_optional_component(
+            "SD_CPP_T5XXL",
+            root,
+            ("t5xxl_fp8_e4m3fn.safetensors", "t5xxl_fp16.safetensors", "t5xxl-q4_0.gguf"),
+        ) is not None
+        has_clip = _validated_optional_component("SD_CPP_CLIP_L", root, ("clip_l.safetensors",)) is not None
+        return has_vae and has_t5 and has_clip
+    return True
 
 
 def build_sd_cli_args(
@@ -229,12 +246,12 @@ def build_sd_cli_args(
     if preset_key == "wan_video":
         args.extend(["--video-frames", str(int(preset["video_frames"]))])
 
-    for flag, env_key in (
-        ("--vae", "SD_CPP_VAE"),
-        ("--t5xxl", "SD_CPP_T5XXL"),
-        ("--clip_l", "SD_CPP_CLIP_L"),
+    for flag, env_key, fallback_names in (
+        ("--vae", "SD_CPP_VAE", ("ae.safetensors",)),
+        ("--t5xxl", "SD_CPP_T5XXL", ("t5xxl_fp8_e4m3fn.safetensors", "t5xxl_fp16.safetensors", "t5xxl-q4_0.gguf")),
+        ("--clip_l", "SD_CPP_CLIP_L", ("clip_l.safetensors",)),
     ):
-        comp = _validated_optional_component(env_key, root)
+        comp = _validated_optional_component(env_key, root, fallback_names)
         if comp is not None:
             args.extend([flag, str(comp)])
 
