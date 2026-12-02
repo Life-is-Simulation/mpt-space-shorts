@@ -14,13 +14,20 @@ Security & Monetization Guarantees:
 
 from __future__ import annotations
 
+import atexit
+import base64
+from contextlib import contextmanager
+import gc
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Iterator, Literal
 
+import requests
 from loguru import logger
 
 from app.utils import file_security, utils
@@ -210,6 +217,203 @@ def is_sd_cpp_available(models_root: Path | None = None) -> bool:
         has_clip = _validated_optional_component("SD_CPP_CLIP_L", root, ("clip_l.safetensors",)) is not None
         return has_vae and has_t5 and has_clip
     return True
+
+
+def is_wan_video_available(models_root: Path | None = None) -> bool:
+    """Return True if Wan2.1/Wan2.2 weights are present inside models/."""
+    root = (models_root or get_models_root()).resolve()
+    video_enabled = os.getenv("SD_CPP_VIDEO_ENABLED", "false").strip().lower() == "true"
+    if not video_enabled:
+        return False
+    return resolve_preset_model_path("wan_video", models_root=root) is not None
+
+
+def resolve_wan_companions(wan_model: Path, models_root: Path | None = None) -> dict[str, Path]:
+    """Locate optional validated companion VAE/T5 weights for Wan2.1/Wan2.2."""
+    root = (models_root or get_models_root()).resolve()
+    found: dict[str, Path] = {}
+    vae = _validated_optional_component("SD_CPP_WAN_VAE", root, ("wan_2.1_vae.safetensors", "wan2.1_vae.safetensors"))
+    if vae is not None:
+        found["--vae"] = vae
+    t5 = _validated_optional_component("SD_CPP_WAN_T5XXL", root, ("umt5-xxl-encoder-Q5_K_M.gguf", "umt5-xxl-encoder.gguf", "umt5_xxl_fp8_e4m3fn_scaled.safetensors"))
+    if t5 is not None:
+        found["--t5xxl"] = t5
+    return found
+
+
+def get_preferred_ffmpeg_vcodec() -> list[str]:
+    """Return GPU h264_nvenc encoder flags when enabled, or libx264 fallback."""
+    codec = os.getenv("FFMPEG_VIDEO_CODEC", "h264_nvenc").strip().lower()
+    if codec == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p"]
+
+
+def run_ffmpeg_with_nvenc_fallback(
+    *,
+    input_args: list[str],
+    vf_or_filter: list[str],
+    output_args: list[str],
+    cwd: Path,
+    timeout: int = 240,
+) -> None:
+    """Run FFmpeg with shell=False using h264_nvenc first and falling back cleanly to libx264."""
+    ffmpeg_bin = utils.get_ffmpeg_binary() or "ffmpeg"
+    vcodec_args = get_preferred_ffmpeg_vcodec()
+    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", *input_args, *vf_or_filter, *vcodec_args, *output_args]
+    res = subprocess.run(cmd, cwd=str(cwd), shell=False, capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0 and "h264_nvenc" in vcodec_args:
+        logger.warning(f"h264_nvenc unavailable ({res.stderr.strip()[:160]}); falling back to libx264.")
+        cpu_vcodec = ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p"]
+        cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", *input_args, *vf_or_filter, *cpu_vcodec, *output_args]
+        res = subprocess.run(cmd, cwd=str(cwd), shell=False, capture_output=True, text=True, timeout=timeout)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg failed ({res.returncode}): {res.stderr.strip()}")
+
+
+_ACTIVE_SERVER_LOCK = threading.Lock()
+_ACTIVE_WAN_SERVER: "BatchSdServerSession | None" = None
+
+
+def resolve_sd_server_binary() -> str:
+    """Locate compiled stable-diffusion.cpp HTTP server binary (`sd-server`)."""
+    env_bin = os.getenv("SD_SERVER_BIN", "").strip()
+    if env_bin and Path(env_bin).exists():
+        return env_bin
+    for candidate in ("/usr/local/bin/sd-server",):
+        if Path(candidate).exists():
+            return candidate
+    found = shutil.which("sd-server")
+    if not found:
+        raise FileNotFoundError("Compiled stable-diffusion.cpp server (`sd-server`) not found.")
+    return found
+
+
+class BatchSdServerSession:
+    """
+    Ephemeral loopback-only `sd-server` process keeping GPU diffusion weights resident
+    during a single batch and guaranteeing 100% GPU VRAM & RAM unload on exit.
+    """
+
+    def __init__(self, *, host: str = "127.0.0.1", port: int = 1235, models_root: Path | None = None) -> None:
+        self.host = host
+        self.port = int(port)
+        self.base_url = f"http://{self.host}:{self.port}"
+        self.models_root = (models_root or get_models_root()).resolve()
+        self.output_tmp = Path("/tmp/sd_server_space_out")
+        self._proc: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        wan_model = resolve_preset_model_path("wan_video", models_root=self.models_root)
+        if wan_model is None:
+            raise FileNotFoundError(f"Wan2.2/Wan2.1 weight not found in {self.models_root}.")
+        binary = resolve_sd_server_binary()
+        self.output_tmp.mkdir(parents=True, exist_ok=True)
+        cmd: list[str] = [
+            binary,
+            "--listen-ip", self.host,
+            "--listen-port", str(self.port),
+            "--model-dir", str(self.models_root),
+            "--output-dir", str(self.output_tmp),
+            "--no-media-view",
+            "--diffusion-model", str(wan_model),
+            "--offload-to-cpu",
+            "--vae-tiling",
+        ]
+        for flag, comp_path in resolve_wan_companions(wan_model, self.models_root).items():
+            cmd.extend([flag, str(comp_path)])
+        logger.info(f"Starting ephemeral batch sd-server on 127.0.0.1:{self.port} (auto-unloads on batch end)...")
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.output_tmp),
+            shell=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        atexit.register(self.shutdown)
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                err = (self._proc.stderr.read() if self._proc.stderr else "")[:300]
+                self.shutdown()
+                raise RuntimeError(redact_secrets(f"sd-server exited prematurely: {err}"))
+            try:
+                resp = requests.get(f"{self.base_url}/sdcpp/v1/models/status", timeout=2)
+                resp.close()
+                if resp.status_code == 200:
+                    logger.success(f"Ephemeral sd-server ready on {self.base_url}")
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(0.5)
+        self.shutdown()
+        raise TimeoutError("Timed out waiting for ephemeral sd-server readiness.")
+
+    def shutdown(self) -> None:
+        global _ACTIVE_WAN_SERVER
+        with _ACTIVE_SERVER_LOCK:
+            if _ACTIVE_WAN_SERVER is self:
+                _ACTIVE_WAN_SERVER = None
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    logger.info("Unloading ephemeral sd-server (freeing 100% of GPU VRAM & RAM)...")
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            finally:
+                if proc.stderr is not None:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+                shutil.rmtree(self.output_tmp, ignore_errors=True)
+
+
+@contextmanager
+def wan_server_session(models_root: Path | None = None) -> Iterator[BatchSdServerSession | None]:
+    """Keep Wan2.2 weights loaded for a batch and guarantee 100% VRAM unload in finally."""
+    global _ACTIVE_WAN_SERVER
+    use_server = os.getenv("SD_SERVER_BATCH_CACHE", "true").strip().lower() == "true"
+    if not use_server or not is_wan_video_available(models_root=models_root):
+        yield None
+        return
+    session = BatchSdServerSession(models_root=models_root)
+    try:
+        session.start()
+        with _ACTIVE_SERVER_LOCK:
+            _ACTIVE_WAN_SERVER = session
+        yield session
+    except Exception as exc:
+        logger.warning(redact_secrets(f"Ephemeral sd-server unavailable ({exc}); using stateless sd-cli."))
+        session.shutdown()
+        yield None
+    finally:
+        session.shutdown()
+
+
+def release_gpu_memory() -> None:
+    """Explicitly shut down any active GPU server and clear CUDA/PyTorch caches after batch completion."""
+    active: BatchSdServerSession | None
+    with _ACTIVE_SERVER_LOCK:
+        active = _ACTIVE_WAN_SERVER
+    if active is not None:
+        active.shutdown()
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except Exception:
+        pass
 
 
 def build_sd_cli_args(

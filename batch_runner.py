@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import difflib
 import json
 import os
 import re
@@ -25,7 +26,7 @@ from google.genai import types
 from loguru import logger
 from pydantic import BaseModel, Field, model_validator
 
-from app.services import hybrid_visual, nasa_provider, voice, youtube_uploader
+from app.services import hybrid_visual, nasa_provider, sd_cpp_provider, voice, youtube_uploader
 from app.utils import file_security, utils
 from app.utils.logging_utils import redact_secrets
 
@@ -503,13 +504,50 @@ def _format_ass_ts(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
+def align_whisper_to_script(
+    whisper_words: list[tuple[float, float, str]],
+    script_text: str,
+) -> list[tuple[float, float, str]]:
+    """Map faster-whisper timestamps onto exact narration_script spelling (protecting scientific terms)."""
+    script_tokens = [t for t in (script_text or "").split() if t.strip()]
+    if not script_tokens or not whisper_words:
+        return whisper_words
+
+    norm = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
+    w_norm = [norm(w[2]) for w in whisper_words]
+    s_norm = [norm(t) for t in script_tokens]
+
+    aligned: list[tuple[float, float, str]] = []
+    matcher = difflib.SequenceMatcher(None, w_norm, s_norm, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if j1 == j2:
+            continue
+        if tag == "equal":
+            for wi, si in zip(range(i1, i2), range(j1, j2)):
+                aligned.append((whisper_words[wi][0], whisper_words[wi][1], script_tokens[si]))
+            continue
+        count = j2 - j1
+        if i2 > i1:
+            t_start = whisper_words[i1][0]
+            t_end = max(t_start + 0.12 * count, whisper_words[i2 - 1][1])
+        else:
+            t_start = aligned[-1][1] if aligned else 0.0
+            t_end = t_start + 0.25 * count
+        step = max(0.08, (t_end - t_start) / count)
+        for offset, si in enumerate(range(j1, j2)):
+            aligned.append((t_start + offset * step, t_start + (offset + 1) * step, script_tokens[si]))
+    return aligned
+
+
 def build_whisper_ass_captions(
     whisper_model: WhisperModel,
     audio_path: Path,
     ass_path: Path,
     video_dir: Path,
+    *,
+    script_text: str = "",
 ) -> Path:
-    """Transcribe local narration using int8 faster-whisper and emit 3-word bold .ass captions."""
+    """Transcribe narration using int8 faster-whisper and emit safe-zone kinetic word-highlighted ASS captions."""
     import soundfile as sf
 
     wav_16k = video_dir / "voice_16k.wav"
@@ -520,36 +558,46 @@ def build_whisper_ass_captions(
         wav_16k.unlink(missing_ok=True)
 
     segments, _ = whisper_model.transcribe(samples, beam_size=5, word_timestamps=True)
-    words: list[tuple[float, float, str]] = []
+    raw_words: list[tuple[float, float, str]] = []
     for seg in segments:
         if seg.words:
             for w in seg.words:
                 tok = w.word.strip()
                 if tok:
-                    words.append((float(w.start), float(w.end), tok))
+                    raw_words.append((float(w.start), float(w.end), tok))
         else:
             toks = seg.text.strip().split()
             if toks:
                 step = max(0.1, (float(seg.end) - float(seg.start)) / len(toks))
                 for idx, tok in enumerate(toks):
-                    words.append((float(seg.start) + idx * step, float(seg.start) + (idx + 1) * step, tok))
+                    raw_words.append((float(seg.start) + idx * step, float(seg.start) + (idx + 1) * step, tok))
 
+    words = align_whisper_to_script(raw_words, script_text) if script_text else raw_words
+
+    # White unfilled -> Gold (&H0000D7FF) active word sweep inside Shorts safe zone (MarginR=200, MarginV=460)
     header = (
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\n\n"
         "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
         "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: ShortsBold,DejaVu Sans,72,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,"
-        "100,100,0,0,1,6,2,2,60,60,340,1\n\n"
+        "Style: ShortsBold,DejaVu Sans,68,&H0000D7FF,&H00FFFFFF,&H00000000,&H90000000,-1,0,0,0,"
+        "100,100,1,0,1,6,2,2,80,200,460,1\n\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     lines: list[str] = []
     for i in range(0, len(words), 3):
         grp = words[i : i + 3]
-        text = " ".join(item[2] for item in grp).upper().replace("{", "\\{").replace("}", "\\}")
+        start_t = grp[0][0]
+        end_t = max(grp[-1][1], start_t + 0.30)
+        parts: list[str] = []
+        for w_start, w_end, tok in grp:
+            dur_cs = max(8, int(round(max(0.08, w_end - w_start) * 100)))
+            safe_tok = tok.upper().replace("{", "\\{").replace("}", "\\}")
+            parts.append(f"{{\\kf{dur_cs}}}{safe_tok}")
+        kinetic_text = "{\\fad(60,60)}" + " ".join(parts)
         lines.append(
-            f"Dialogue: 0,{_format_ass_ts(grp[0][0])},{_format_ass_ts(max(grp[-1][1], grp[0][0] + 0.25))},"
-            f"ShortsBold,,0,0,0,,{text}"
+            f"Dialogue: 0,{_format_ass_ts(start_t)},{_format_ass_ts(end_t)},"
+            f"ShortsBold,,0,0,0,,{kinetic_text}"
         )
     ass_path.write_text(header + "\n".join(lines) + "\n", encoding="utf-8")
     return ass_path
@@ -670,7 +718,7 @@ def render_short_mp4(
     )
 
     if use_xfade:
-        fade_sec = 0.35
+        fade_sec = 0.25
         inputs: list[str] = []
         for p in clip_paths:
             inputs.extend(["-i", p.name])
@@ -693,43 +741,50 @@ def render_short_mp4(
 
         filter_parts.extend(
             [
-                f"[{prev_label}]tpad=stop_mode=clone:stop_duration=30,ass={ass_path.name}[vout]",
-                f"[{voice_idx}:a]volume=1.0[vo]",
-                f"[{sfx_idx}:a]volume=0.25[sfx]",
-                "[vo][sfx]amix=inputs=2:duration=first[aout]",
+                f"[{prev_label}]tpad=stop_mode=clone:stop_duration=30,eq=contrast=1.04:saturation=1.08,ass={ass_path.name}[vout]",
+                f"[{voice_idx}:a]aresample=48000,asplit=2[vo_mix][vo_sc]",
+                f"[{sfx_idx}:a]aresample=48000,volume=0.35[sfx_raw]",
+                "[sfx_raw][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[sfx_ducked]",
+                "[vo_mix][sfx_ducked]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]",
             ]
         )
-        _run_ffmpeg(
-            [
-                *inputs,
-                "-filter_complex", ";".join(filter_parts),
-                "-map", "[vout]", "-map", "[aout]",
+        sd_cpp_provider.run_ffmpeg_with_nvenc_fallback(
+            input_args=inputs,
+            vf_or_filter=["-filter_complex", ";".join(filter_parts), "-map", "[vout]", "-map", "[aout]"],
+            output_args=[
                 "-t", f"{duration_sec + 0.5:.2f}",
-                "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
-                "-r", "30", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                "-r", "60", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
                 out_mp4.name,
             ],
             cwd=video_dir,
+            timeout=300,
         )
         return out_mp4
 
     concat_txt = video_dir / "clips.txt"
     concat_txt.write_text("\n".join(f"file '{p.name}'" for p in clip_paths) + "\n", encoding="utf-8")
 
-    _run_ffmpeg(
-        [
+    filter_single = (
+        f"[0:v]eq=contrast=1.04:saturation=1.08,ass={ass_path.name}[vout];"
+        "[1:a]aresample=48000,asplit=2[vo_mix][vo_sc];"
+        "[2:a]aresample=48000,volume=0.35[sfx_raw];"
+        "[sfx_raw][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[sfx_ducked];"
+        "[vo_mix][sfx_ducked]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+    )
+    sd_cpp_provider.run_ffmpeg_with_nvenc_fallback(
+        input_args=[
             "-f", "concat", "-safe", "0", "-i", concat_txt.name,
             "-i", voice_path.name,
             "-stream_loop", "-1", "-i", sfx_path.name,
-            "-filter_complex",
-            f"[0:v]ass={ass_path.name}[vout];[1:a]volume=1.0[vo];[2:a]volume=0.25[sfx];[vo][sfx]amix=inputs=2:duration=first[aout]",
-            "-map", "[vout]", "-map", "[aout]",
+        ],
+        vf_or_filter=["-filter_complex", filter_single, "-map", "[vout]", "-map", "[aout]"],
+        output_args=[
             "-t", f"{duration_sec + 0.5:.2f}",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-r", "30", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            "-r", "60", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
             out_mp4.name,
         ],
         cwd=video_dir,
+        timeout=300,
     )
     return out_mp4
 
@@ -763,76 +818,89 @@ def run_batch(
     whisper_model = None if dry_run else WhisperModel("base.en", device="cpu", compute_type="int8")
 
     plan_items: list[dict] = []
-    for short in batch.shorts:
-        slug = re.sub(r"[^a-z0-9_]+", "_", short.topic.lower())[:32].strip("_") or f"short_{short.video_index}"
-        video_dir = Path(
-            file_security.resolve_path_within_directory(
-                str(DAILY_BATCHES_DIR),
-                str(batch_dir / f"short_{short.video_index:02d}_{slug}"),
-                require_file=False,
-            )
-        )
-        video_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with sd_cpp_provider.wan_server_session():
+            for short in batch.shorts:
+                slug = re.sub(r"[^a-z0-9_]+", "_", short.topic.lower())[:32].strip("_") or f"short_{short.video_index}"
+                video_dir = Path(
+                    file_security.resolve_path_within_directory(
+                        str(DAILY_BATCHES_DIR),
+                        str(batch_dir / f"short_{short.video_index:02d}_{slug}"),
+                        require_file=False,
+                    )
+                )
+                video_dir.mkdir(parents=True, exist_ok=True)
 
-        if dry_run:
-            effective_mode = hybrid_visual.resolve_visual_mode()
-            planned_ai = effective_mode != "nasa_only" and short.visual_source_mix != "nasa_only"
-            item_dict = short.model_dump()
-            item_dict["contains_synthetic_media"] = compute_contains_synthetic_media(
-                visual_style=short.visual_style,
-                style_bible=short.style_bible,
-                used_ai_visuals=planned_ai,
-            )
-            item_dict["visual_provider"] = effective_mode
-            item_dict["output_mp4"] = str(video_dir / f"short_{short.video_index:02d}_final.mp4")
-            plan_items.append(item_dict)
-            continue
+                if dry_run:
+                    effective_mode = hybrid_visual.resolve_visual_mode()
+                    planned_ai = effective_mode != "nasa_only" and short.visual_source_mix != "nasa_only"
+                    item_dict = short.model_dump()
+                    item_dict["contains_synthetic_media"] = compute_contains_synthetic_media(
+                        visual_style=short.visual_style,
+                        style_bible=short.style_bible,
+                        used_ai_visuals=planned_ai,
+                    )
+                    item_dict["visual_provider"] = effective_mode
+                    item_dict["output_mp4"] = str(video_dir / f"short_{short.video_index:02d}_final.mp4")
+                    plan_items.append(item_dict)
+                    continue
 
-        voice_wav = video_dir / "voiceover.wav"
-        sub_maker = voice.kokoro_tts(short.narration_script, voice_id, str(voice_wav))
-        if sub_maker is None or not voice_wav.exists():
-            raise RuntimeError(f"Kokoro TTS failed for Short #{short.video_index}")
+                voice_wav = video_dir / "voiceover.wav"
+                sub_maker = voice.kokoro_tts(short.narration_script, voice_id, str(voice_wav))
+                if sub_maker is None or not voice_wav.exists():
+                    raise RuntimeError(f"Kokoro TTS failed for Short #{short.video_index}")
 
-        import soundfile as sf
+                import soundfile as sf
 
-        audio_data, sr = sf.read(str(voice_wav), dtype="float32")
-        duration_sec = float(len(audio_data) / sr)
+                audio_data, sr = sf.read(str(voice_wav), dtype="float32")
+                duration_sec = float(len(audio_data) / sr)
 
-        ass_path = build_whisper_ass_captions(whisper_model, voice_wav, video_dir / "captions.ass", video_dir)
-        vis_result = hybrid_visual.download_visual_materials(
-            task_id=f"{today_str}-{short.video_index}",
-            search_terms=short.nasa_search_queries,
-            output_dir=str(video_dir),
-            audio_duration=duration_sec,
-            scene_prompts=short.scene_image_prompts,
-            visual_style=short.visual_style,
-            style_bible=short.style_bible,
-            base_seed=42000 + short.seed_offset,
-            camera_shake=(short.sfx_mood in ("explosion", "riser")),
-            prefer_ai_only=(short.genre == "Hard Sci-Fi" or short.visual_source_mix == "ai_heavy_anime"),
-        )
-        clip_paths = [Path(c) for c in vis_result.clip_paths]
-        sfx_path = resolve_sfx_bed(short.sfx_mood, video_dir)
-        out_mp4 = render_short_mp4(
-            clip_paths=clip_paths,
-            voice_path=voice_wav,
-            sfx_path=sfx_path,
-            ass_path=ass_path,
-            duration_sec=duration_sec,
-            video_dir=video_dir,
-            out_name=f"short_{short.video_index:02d}_final.mp4",
-        )
-        item_dict = short.model_dump()
-        item_dict["contains_synthetic_media"] = compute_contains_synthetic_media(
-            visual_style=short.visual_style,
-            style_bible=short.style_bible,
-            used_ai_visuals=vis_result.used_ai_visuals,
-        )
-        item_dict["visual_provider"] = vis_result.provider_used
-        item_dict["ai_scene_count"] = len(vis_result.ai_clip_paths)
-        item_dict["nasa_clip_count"] = len(vis_result.nasa_clip_paths)
-        item_dict["output_mp4"] = str(out_mp4)
-        plan_items.append(item_dict)
+                ass_path = build_whisper_ass_captions(
+                    whisper_model,
+                    voice_wav,
+                    video_dir / "captions.ass",
+                    video_dir,
+                    script_text=short.narration_script,
+                )
+                vis_result = hybrid_visual.download_visual_materials(
+                    task_id=f"{today_str}-{short.video_index}",
+                    search_terms=short.nasa_search_queries,
+                    output_dir=str(video_dir),
+                    audio_duration=duration_sec,
+                    max_clip_duration=4,
+                    scene_prompts=short.scene_image_prompts,
+                    visual_style=short.visual_style,
+                    style_bible=short.style_bible,
+                    base_seed=42000 + short.seed_offset,
+                    camera_shake=(short.sfx_mood in ("explosion", "riser")),
+                    prefer_ai_only=(short.genre == "Hard Sci-Fi" or short.visual_source_mix == "ai_heavy_anime"),
+                )
+                clip_paths = [Path(c) for c in vis_result.clip_paths]
+                sfx_path = resolve_sfx_bed(short.sfx_mood, video_dir)
+                out_mp4 = render_short_mp4(
+                    clip_paths=clip_paths,
+                    voice_path=voice_wav,
+                    sfx_path=sfx_path,
+                    ass_path=ass_path,
+                    duration_sec=duration_sec,
+                    video_dir=video_dir,
+                    out_name=f"short_{short.video_index:02d}_final.mp4",
+                )
+                item_dict = short.model_dump()
+                item_dict["contains_synthetic_media"] = compute_contains_synthetic_media(
+                    visual_style=short.visual_style,
+                    style_bible=short.style_bible,
+                    used_ai_visuals=vis_result.used_ai_visuals,
+                )
+                item_dict["visual_provider"] = vis_result.provider_used
+                item_dict["ai_scene_count"] = len(vis_result.ai_clip_paths)
+                item_dict["nasa_clip_count"] = len(vis_result.nasa_clip_paths)
+                item_dict["output_mp4"] = str(out_mp4)
+                plan_items.append(item_dict)
+    finally:
+        # Unload all GPU diffusion weights & clear CUDA caches before exiting so other GPU workloads get 100% VRAM.
+        whisper_model = None
+        sd_cpp_provider.release_gpu_memory()
 
     if not dry_run:
         plan_items = youtube_uploader.upload_daily_batch(

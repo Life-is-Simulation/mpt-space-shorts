@@ -1,55 +1,70 @@
-# Use NVIDIA CUDA runtime as parent image (includes CUDA 12.1 + cuDNN 8)
-FROM nvidia/cuda:12.1.1-cudnn8-runtime-ubuntu22.04
+# syntax=docker/dockerfile:1
 
-# Avoid interactive timezone prompt
+# Stage 1: Compile leejet/stable-diffusion.cpp with NVIDIA CUDA backend (RTX 5070 sm_120)
+FROM nvidia/cuda:12.8.1-devel-ubuntu22.04 AS sdcpp-cuda-builder
+
+# Verified commit newer than master-584-0a7ae07 (fixing CVE-2026-47748 & CVE-2026-47749)
+ARG SD_CPP_COMMIT=75b3b99053bd43c93fedd9077159c1d530a5bd4c
+ARG SD_BACKEND=cuda
+
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Set the working directory in the container
-WORKDIR /MoneyPrinterTurbo
-RUN chmod 777 /MoneyPrinterTurbo
-
-ENV PYTHONPATH="/MoneyPrinterTurbo"
-
-# 安装链中的任何前置步骤失败都必须终止构建。只有删除系统自带 blinker
-# 属于可忽略操作，因此把容错限制在该子命令的括号内，避免末尾的
-# `|| true` 把 apt、PPA、Python 或 pip 安装失败一并转换成成功状态。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        software-properties-common \
-        git \
-        ffmpeg \
-        curl \
-        && add-apt-repository ppa:deadsnakes/ppa \
-        && apt-get update && apt-get install -y --no-install-recommends \
-        python3.11 \
-        python3.11-venv \
-        python3.11-dev \
-        python3-pip \
-        && ln -sf /usr/bin/python3.11 /usr/bin/python3 \
-        && ln -sf /usr/bin/python3.11 /usr/bin/python \
-        && python3.11 -m pip install --upgrade pip \
-        && (apt-get remove -y python3-blinker || \
-            echo "python3-blinker removal skipped; continuing") \
-        && rm -rf /var/lib/apt/lists/*
+    build-essential \
+    ca-certificates \
+    cmake \
+    git \
+    && rm -rf /var/lib/apt/lists/*
 
-# Copy only the requirements.txt first to leverage Docker cache
-COPY requirements.txt ./
+WORKDIR /src
+RUN git config --global http.version HTTP/1.1 \
+    && git config --global http.postBuffer 524288000 \
+    && git init stable-diffusion.cpp \
+    && cd stable-diffusion.cpp \
+    && git remote add origin https://github.com/leejet/stable-diffusion.cpp.git \
+    && (git fetch --depth 1 origin "${SD_CPP_COMMIT}" || git fetch --depth 1 origin "${SD_CPP_COMMIT}") \
+    && git checkout FETCH_HEAD \
+    && (git submodule update --init --recursive --depth 1 || git submodule update --init --recursive --depth 1)
 
-# Install Python dependencies
-RUN python3 -m pip install --no-cache-dir \
-    -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \
-    --retries 3 --timeout 60 -r requirements.txt || \
-    python3 -m pip install --no-cache-dir \
-    -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple/ --trusted-host mirrors.tuna.tsinghua.edu.cn \
-    --retries 3 --timeout 60 -r requirements.txt || \
-    python3 -m pip install --no-cache-dir \
-    --retries 3 --timeout 60 -r requirements.txt
+WORKDIR /src/stable-diffusion.cpp
+RUN CMAKE_FLAGS="-DCMAKE_BUILD_TYPE=Release -DSD_BUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF" \
+    && if [ "${SD_BACKEND}" = "cuda" ]; then \
+         CMAKE_FLAGS="${CMAKE_FLAGS} -DSD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89;120 -DGGML_CUDA_FA_ALL_QUANTS=ON"; \
+       fi \
+    && cmake -B build ${CMAKE_FLAGS} \
+    && cmake --build build --target sd-cli -j"$(nproc)" \
+    && mkdir -p /opt/cuda-libs \
+    && ldd build/bin/sd-cli | awk '/=> \// {print $3}' | grep -E 'cudart|cublas|curand|cusparse|nvrtc|nccl' | while read -r lib; do \
+         cp -L "$lib" /opt/cuda-libs/ 2>/dev/null || true; \
+       done \
+    && cmake --build build --target sd-server -j"$(nproc)"
 
-# Now copy the rest of the codebase into the image
-COPY . .
+# Stage 2: Reuse hardened mpt-space-shorts:latest base image with UID 1000 appuser
+FROM mpt-space-shorts:latest
 
-# Expose the port the app runs on
-EXPOSE 8501
+USER root
 
-# 容器内部必须监听 0.0.0.0，宿主机仍通过 docker 端口映射限制为 127.0.0.1。
-# browser.serverAddress 只决定浏览器展示的访问地址，不能替代 server.address。
-CMD ["streamlit", "run", "./webui/Main.py", "--server.address=0.0.0.0", "--server.port=8501", "--browser.serverAddress=127.0.0.1", "--server.enableCORS=True", "--browser.gatherUsageStats=False", "--client.toolbarMode=minimal", "--logger.hideWelcomeMessage=True", "--server.showEmailPrompt=False"]
+COPY --from=sdcpp-cuda-builder /src/stable-diffusion.cpp/build/bin/sd-cli /usr/local/bin/sd-cli
+COPY --from=sdcpp-cuda-builder /src/stable-diffusion.cpp/build/bin/sd-server /usr/local/bin/sd-server
+COPY --from=sdcpp-cuda-builder /opt/cuda-libs/ /usr/local/lib/cuda/
+
+RUN ln -sf /usr/local/bin/sd-cli /usr/local/bin/sd \
+    && echo "/usr/local/lib/cuda" > /etc/ld.so.conf.d/cuda.conf \
+    && ldconfig \
+    && chmod 0755 /usr/local/bin/sd-cli /usr/local/bin/sd-server
+
+ENV SD_BACKEND=cuda \
+    SD_CLI_BIN=/usr/local/bin/sd-cli \
+    SD_SERVER_BIN=/usr/local/bin/sd-server \
+    SD_MODELS_DIR=/MoneyPrinterTurbo/models \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
+
+COPY --chown=1000:1000 . /MoneyPrinterTurbo
+
+RUN cp -n /MoneyPrinterTurbo/config.example.toml /MoneyPrinterTurbo/config.toml || true \
+    && chown -R 1000:1000 /MoneyPrinterTurbo
+
+USER 1000:1000
+
+CMD ["python", "batch_runner.py"]

@@ -244,8 +244,9 @@ def animate_scene_image(
     allowed_root: Path,
     clip_duration: int = 5,
     camera_shake: bool = False,
+    motion_index: int = 0,
 ) -> Path:
-    """Animate a 9:16 AI image with MPT slow-zoom Ken Burns + optional FFmpeg camera shake."""
+    """Animate a 9:16 AI image with varied 60fps Ken Burns camera trajectories + optional shake."""
     safe_mp4 = Path(
         file_security.resolve_path_within_directory(
             str(allowed_root), str(dest_mp4), require_file=False
@@ -253,43 +254,38 @@ def animate_scene_image(
     )
     fitted_png = _fit_and_save_portrait_png(image_bytes, safe_mp4.with_suffix(".png"), allowed_root)
 
-    zoomed_path: str = ""
+    dur = max(3, min(int(clip_duration), 8))
+    frames = dur * 60
+    variant = motion_index % 4
+    if variant == 0:
+        zp = f"zoompan=z='min(zoom+0.0008,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
+    elif variant == 1:
+        zp = f"zoompan=z='if(lte(zoom,1.0),1.18,max(1.0,zoom-0.0008))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
+    elif variant == 2:
+        zp = f"zoompan=z='1.12':x='min(iw-iw/zoom,on*0.7)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
+    else:
+        zp = f"zoompan=z='1.12':x='max(0,(iw-iw/zoom)-on*0.7)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
+
+    shake_crop = (
+        "scale=1120:1992,crop=1080:1920:x='20+6*sin(t*4.5)':y='36+6*cos(t*3.7)',"
+        if camera_shake
+        else ""
+    )
+    vf = (
+        "scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,"
+        f"{zp},{shake_crop}eq=contrast=1.03:saturation=1.06,setsar=1"
+    )
     try:
-        zoomed_path = video.render_image_zoom_video(
-            str(fitted_png),
-            clip_duration=max(3, min(int(clip_duration), 8)),
-            image_motion=ImageMotion.zoom,
-        )
-        vf = (
-            "scale=1120:1992,crop=1080:1920:x='20+6*sin(t*4.5)':y='36+6*cos(t*3.7)',fps=30,setsar=1"
-            if camera_shake
-            else "scale=1080:1920,fps=30,setsar=1"
-        )
-        ffmpeg_bin = utils.get_ffmpeg_binary() or "ffmpeg"
-        res = subprocess.run(
-            [
-                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-i", zoomed_path,
-                "-vf", vf,
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
-                safe_mp4.name,
-            ],
-            cwd=str(safe_mp4.parent),
-            shell=False,
-            capture_output=True,
-            text=True,
+        sd_cpp_provider.run_ffmpeg_with_nvenc_fallback(
+            input_args=["-loop", "1", "-i", fitted_png.name],
+            vf_or_filter=["-vf", vf],
+            output_args=["-t", f"{dur:.2f}", "-r", "60", "-an", safe_mp4.name],
+            cwd=safe_mp4.parent,
             timeout=120,
         )
-        if res.returncode != 0:
-            raise RuntimeError(f"FFmpeg scene animation failed: {res.stderr.strip()}")
         return safe_mp4
     finally:
         fitted_png.unlink(missing_ok=True)
-        if zoomed_path and os.path.exists(zoomed_path):
-            try:
-                Path(zoomed_path).unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def _generate_cloud_scene_clips(
@@ -320,6 +316,7 @@ def _generate_cloud_scene_clips(
                 allowed_root=out_root,
                 clip_duration=clip_duration,
                 camera_shake=camera_shake,
+                motion_index=idx - 1,
             )
             ai_clips.append(str(rendered))
         except Exception as exc:

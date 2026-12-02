@@ -1,12 +1,17 @@
-# Hardened GPU override for NVIDIA CUDA (e.g., RTX 5070)
+# Hardened GPU override for NVIDIA CUDA (RTX 5070 sm_120 + NVENC)
 # Usage: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 services:
   webui:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.gpu
       args:
         SD_BACKEND: cuda
+    image: mpt-space-shorts-gpu:latest
+    environment:
+      - SD_BACKEND=cuda
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
     deploy:
       resources:
         reservations:
@@ -18,9 +23,14 @@ services:
   api:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.gpu
       args:
         SD_BACKEND: cuda
+    image: mpt-space-shorts-gpu:latest
+    environment:
+      - SD_BACKEND=cuda
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
     deploy:
       resources:
         reservations:
@@ -32,9 +42,14 @@ services:
   batch-runner:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.gpu
       args:
         SD_BACKEND: cuda
+    image: mpt-space-shorts-gpu:latest
+    environment:
+      - SD_BACKEND=cuda
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
     deploy:
       resources:
         reservations:
