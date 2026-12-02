@@ -1,0 +1,11 @@
+.env
+*.dpapi
+storage/
+state/
+__pycache__/
+*.pyc
+.git/
+.pytest_cache/
+config.toml
+
+models/

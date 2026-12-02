@@ -1,0 +1,137 @@
+# Notes:
+# 1. Primary dependency sources are consolidated in pyproject.toml.
+# 2. The runtime environment is pinned via uv.lock to avoid different machines resolving different version combinations.
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mpt"
+version = "1.3.11"
+description = "Official MoneyPrinterTurbo package with WebUI and CLI, maintained by harry0703."
+readme = "docs/pypi-description.md"
+requires-python = ">=3.11,<3.13"
+license = { text = "MIT" }
+dependencies = [
+    "moviepy==2.2.1",
+    "streamlit==1.66.1",
+    # Keep the media-response compatibility test passing with the patched stack.
+    "starlette==1.3.1",
+    "streamlit-tour==1.1.0",
+    "edge-tts==7.3.1",
+    "kokoro==0.9.4",
+    "soundfile>=0.12.1,<0.14.0",
+    "numpy>=1.26.4,<2.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "python-dotenv>=1.0.1,<2.0.0",
+    "google-api-python-client>=2.150.0,<3.0.0",
+    "google-auth-oauthlib>=1.2.1,<2.0.0",
+    "fastapi==0.136.3",
+    "uvicorn==0.32.1",
+    "openai==2.24.0",
+    "faster-whisper==1.1.0",
+    # Kept consistent with requirements.txt: PyAV 19 removed parameters used by Whisper.
+    "av<19",
+    "toml==0.10.2",
+    "imageio-ffmpeg==0.6.0",
+    "loguru==0.7.3",
+    "dashscope==1.20.14",
+    "azure-cognitiveservices-speech==1.41.1",
+    "redis==5.2.0",
+    "python-multipart==0.0.30",
+    "pyyaml==6.0.3",
+    "requests==2.33.1",
+    "packaging==24.2",
+    "socksio==1.0.0",
+    "pydub==0.25.1",
+    "audioop-lts==0.2.2; python_version >= '3.13'",
+    "litellm==1.103.1",
+    "google-genai==2.11.0",
+    "pyjwt[crypto]>=2.10.1,<3",
+    "filelock>=4.2.1,<5",
+    # Arabic subtitle shaping and rendering (HarfBuzz + FreeType, bundled in wheel, no system libs required).
+    "khatt[video]==0.4.0",
+]
+
+[project.scripts]
+mpt = "app.launcher:main"
+
+[project.urls]
+Homepage = "https://github.com/harry0703/MoneyPrinterTurbo"
+Issues = "https://github.com/harry0703/MoneyPrinterTurbo/issues"
+
+[project.optional-dependencies]
+# Optional TwelveLabs (https://twelvelabs.io) video-understanding/embedding
+# integration. Only needed when `twelvelabs_api_keys` is configured; install
+# with `uv sync --extra twelvelabs`.
+twelvelabs = [
+    "twelvelabs>=1.2.8",
+]
+
+[dependency-groups]
+dev = [
+    "coverage==7.15.1",
+    "pytest==9.1.1",
+    "ruff==0.15.21",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# WebUI must add the project root to sys.path before importing the app package.
+"webui/Main.py" = ["E402"]
+
+[tool.coverage.run]
+# Branch coverage catches cases where a line executes but the other branch of a condition
+# is never verified, making it a better CI quality baseline than line coverage alone.
+# Both CLI and WebUI are production entry points, so they are included alongside the app
+# service layer, server startup entry, and agent-facing Skill scripts to avoid partial coverage.
+branch = true
+source = ["app", "cli", "webui", "main", "docs/skill"]
+
+[tool.coverage.report]
+# Measured branch coverage for full test runs on Python 3.11 and 3.13 exceeds 70.4%.
+# Using 70% as a stable floor locks in failure-state, async publishing recovery, and Redis
+# atomic update tests while leaving margin for minor branch differences across Python
+# versions and operating systems.
+fail_under = 70
+show_missing = true
+skip_covered = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["app", "webui"]
+
+# Keep default Chinese/English and Vietnamese fonts. Two large fallback font weights are
+# excluded from the wheel to stay under PyPI's default file size limit; source distribution
+# keeps all font files intact.
+[tool.hatch.build.targets.wheel.force-include]
+"cli.py" = "app/cli.py"
+"config.example.toml" = "app/_assets/config.example.toml"
+"resource/fonts/STHeitiMedium.ttc" = "app/_assets/resource/fonts/STHeitiMedium.ttc"
+"resource/fonts/MicrosoftYaHeiBold.ttc" = "app/_assets/resource/fonts/MicrosoftYaHeiBold.ttc"
+"resource/fonts/BeVietnamPro-Bold.ttf" = "app/_assets/resource/fonts/BeVietnamPro-Bold.ttf"
+"resource/fonts/BeVietnamPro-Medium.ttf" = "app/_assets/resource/fonts/BeVietnamPro-Medium.ttf"
+"resource/fonts/Charm-Bold.ttf" = "app/_assets/resource/fonts/Charm-Bold.ttf"
+"resource/fonts/Charm-Regular.ttf" = "app/_assets/resource/fonts/Charm-Regular.ttf"
+"resource/fonts/UTM Kabel KT.ttf" = "app/_assets/resource/fonts/UTM Kabel KT.ttf"
+"resource/songs" = "app/_assets/resource/songs"
+"resource/public" = "app/_assets/resource/public"
+
+[tool.hatch.build]
+exclude = ["**/.DS_Store", "**/__pycache__", "**/*.pyc", "**/.streamlit"]
+
+[tool.hatch.build.targets.sdist]
+# Use an allowlist to prevent local configs, credentials, storage, AGENTS.md, etc. from entering sdist.
+include = [
+    "/app", "/cli.py", "/webui", "/config.example.toml", "/pyproject.toml",
+    "/uv.lock", "/LICENSE", "/docs/pypi-description.md", "/docs/packaging.md",
+    "/test/services/test_packaging.py", "/resource/songs", "/resource/public",
+    "/resource/fonts/STHeitiMedium.ttc", "/resource/fonts/MicrosoftYaHeiBold.ttc",
+    "/resource/fonts/BeVietnamPro-Bold.ttf", "/resource/fonts/BeVietnamPro-Medium.ttf",
+    "/resource/fonts/Charm-Bold.ttf", "/resource/fonts/Charm-Regular.ttf",
+    "/resource/fonts/UTM Kabel KT.ttf",
+]
+
+[tool.uv]
+package = true
+# MoviePy 2.2.1 caps Pillow below 12; patched Pillow is required for image decoding.
+# Keep this in sync with requirements-security.txt for container/legacy installs.
+override-dependencies = ["pillow>=13.0.0,<14"]

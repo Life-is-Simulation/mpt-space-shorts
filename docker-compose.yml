@@ -1,0 +1,49 @@
+x-hardened-common: &hardened-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: mpt-space-shorts:latest
+  user: "1000:1000"
+  env_file:
+    - .env
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=1g
+  volumes:
+    - ./storage:/MoneyPrinterTurbo/storage
+    - ${YT_DUMP_DIR:-./storage/daily_batches}:/MoneyPrinterTurbo/storage/daily_batches
+    - ./state:/MoneyPrinterTurbo/state
+    - ./models:/MoneyPrinterTurbo/models:ro
+    - ./assets/sfx:/MoneyPrinterTurbo/assets/sfx:ro
+    - model_cache:/home/appuser/.cache
+
+services:
+  webui:
+    <<: *hardened-common
+    container_name: mpt-space-webui
+    ports:
+      - "127.0.0.1:8501:8501"
+    command: [ "streamlit", "run", "./webui/Main.py", "--server.address=0.0.0.0", "--server.port=8501", "--browser.serverAddress=127.0.0.1", "--server.enableCORS=True", "--browser.gatherUsageStats=False", "--client.toolbarMode=minimal", "--logger.hideWelcomeMessage=True", "--server.showEmailPrompt=False" ]
+    restart: unless-stopped
+
+  api:
+    <<: *hardened-common
+    container_name: mpt-space-api
+    ports:
+      - "127.0.0.1:8080:8080"
+    command: [ "python", "main.py" ]
+    restart: unless-stopped
+
+  batch-runner:
+    <<: *hardened-common
+    container_name: mpt-space-batch
+    ports:
+      - "127.0.0.1:8081:8081"
+    command: [ "python", "batch_runner.py" ]
+
+volumes:
+  model_cache:
