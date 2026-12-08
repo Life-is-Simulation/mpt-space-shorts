@@ -26,7 +26,14 @@ from google.genai import types
 from loguru import logger
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.services import hybrid_visual, nasa_provider, sd_cpp_provider, voice, youtube_uploader
+from app.services import (
+    hybrid_visual,
+    nasa_provider,
+    sd_cpp_provider,
+    video_analyzer,
+    voice,
+    youtube_uploader,
+)
 from app.utils import file_security, utils
 from app.utils.logging_utils import redact_secrets
 
@@ -61,13 +68,13 @@ DEFAULT_STYLE_BIBLE_ANIME = (
 
 
 def apply_style_bible(prompts: list[str], style_bible: str) -> list[str]:
-    """Prepend and append a Short's unified style_bible identically to all 5-6 scene prompts."""
+    """Prepend a Short's unified style_bible once cleanly (avoids redundant CLIP/T5 truncation)."""
     bible = re.sub(r"\s+", " ", style_bible).strip()
     decorated: list[str] = []
     for p in prompts:
         cleaned = re.sub(r"\s+", " ", p).strip()
-        if bible and not cleaned.startswith(bible):
-            decorated.append(f"{bible} | {cleaned} | {bible}")
+        if bible and bible.lower() not in cleaned.lower():
+            decorated.append(f"{bible} | {cleaned}")
         else:
             decorated.append(cleaned)
     return decorated
@@ -121,18 +128,18 @@ class ShortScript(BaseModel):
     contains_synthetic_media: bool = False
     narration_script: str = Field(
         description=(
-            "95-135 spoken words starting with 'What if...', 'Suppose...', or "
-            "'What would happen if...', ending cleanly for a seamless loop."
+            "175-215 spoken words (~80s runtime) starting with 'What if...', 'Suppose...', "
+            "'What would happen if...', or 'Imagine...', ending cleanly for a seamless loop."
         )
     )
     scene_image_prompts: list[str] = Field(
         min_length=5,
-        max_length=6,
+        max_length=10,
         description=(
-            "5-6 detailed 9:16 vertical visual prompts tailored to visual_style and style_bible."
+            "8-10 chronological 9:16 vertical visual prompts aligned beat-for-beat to narration_script."
         ),
     )
-    nasa_search_queries: list[str] = Field(min_length=2, max_length=5)
+    nasa_search_queries: list[str] = Field(min_length=2, max_length=6)
     sfx_mood: Literal["explosion", "riser", "ambient", "plasma"] = "ambient"
     title: str = Field(max_length=55)
     description: str = Field(max_length=450)
@@ -294,6 +301,41 @@ def _extract_json_payload(raw_text: str) -> str:
     return text
 
 
+def _compact_json_schema(schema_cls: type[BaseModel]) -> dict:
+    """Strip redundant string description/title metadata from JSON schema while keeping field properties."""
+    def _prune(node):
+        if isinstance(node, dict):
+            return {
+                k: _prune(v)
+                for k, v in node.items()
+                if not (k in ("description", "title") and isinstance(v, str))
+            }
+        if isinstance(node, list):
+            return [_prune(x) for x in node]
+        return node
+
+    return _prune(schema_cls.model_json_schema())
+
+
+class CatchupBatchPlan(BaseModel):
+    """Single-call multi-day catch-up schema containing 1 DailyBatch per missed day."""
+
+    batches: list[DailyBatch] = Field(min_length=1, max_length=3)
+
+
+def _is_duplicate_topic(topic: str, seen_topics: list[str]) -> bool:
+    norm = re.sub(r"[^a-z0-9]+", " ", (topic or "").lower()).strip()
+    if not norm:
+        return True
+    for old in seen_topics[-120:]:
+        old_norm = re.sub(r"[^a-z0-9]+", " ", str(old or "").lower()).strip()
+        if not old_norm:
+            continue
+        if norm == old_norm or difflib.SequenceMatcher(None, norm, old_norm).ratio() >= 0.72:
+            return True
+    return False
+
+
 def build_gemini_client(api_key: str, *, use_vertexai: bool | None = None) -> genai.Client:
     """
     Create google-genai Client using explicit GEMINI_USE_VERTEXAI routing (never AQ. prefix).
@@ -309,7 +351,12 @@ def build_gemini_client(api_key: str, *, use_vertexai: bool | None = None) -> ge
     )
 
 
-def _generate_batch_with_groq(system_prompt: str, user_prompt: str) -> DailyBatch:
+def _generate_batch_with_groq(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    schema_cls: type[BaseModel] = DailyBatch,
+) -> BaseModel:
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key or api_key.startswith("your_"):
         raise RuntimeError("GROQ_API_KEY is missing.")
@@ -317,12 +364,12 @@ def _generate_batch_with_groq(system_prompt: str, user_prompt: str) -> DailyBatc
     endpoint = nasa_provider.validate_nasa_url(GROQ_ENDPOINT)
     primary = _resolve_groq_model(os.getenv("GROQ_MODEL"))
     models_to_try = [primary] if primary == GROQ_FALLBACK_MODEL else [primary, GROQ_FALLBACK_MODEL]
-    schema_hint = json.dumps(DailyBatch.model_json_schema(), ensure_ascii=False)
+    compact_schema = _compact_json_schema(schema_cls)
+    schema_hint = json.dumps(compact_schema, separators=(",", ":"), ensure_ascii=False)
     full_user_prompt = (
         f"{user_prompt}\n\n"
-        "CRITICAL: Output valid JSON matching the schema below, and the 'shorts' array "
-        "MUST contain EXACTLY 5 objects (video_index 1, 2, 3, 4, 5).\n\n"
-        f"Required JSON Schema:\n{schema_hint}"
+        f"CRITICAL: Return strictly valid JSON matching {schema_cls.__name__} schema below.\n"
+        f"Schema:{schema_hint}"
     )
 
     last_err: Exception | None = None
@@ -332,9 +379,9 @@ def _generate_batch_with_groq(system_prompt: str, user_prompt: str) -> DailyBatc
             {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "DailyBatch",
+                    "name": schema_cls.__name__,
                     "strict": False,
-                    "schema": DailyBatch.model_json_schema(),
+                    "schema": compact_schema,
                 },
             },
         ):
@@ -363,14 +410,19 @@ def _generate_batch_with_groq(system_prompt: str, user_prompt: str) -> DailyBatc
                 finally:
                     resp.close()
                 content = data["choices"][0]["message"]["content"]
-                return DailyBatch.model_validate_json(_extract_json_payload(content))
+                return schema_cls.model_validate_json(_extract_json_payload(content))
             except Exception as exc:
                 last_err = exc
                 logger.warning(redact_secrets(f"Groq model '{model_id}' attempt failed: {exc}"))
     raise RuntimeError(redact_secrets(f"Groq batch generation failed: {last_err}"))
 
 
-def _generate_batch_with_gemini(system_prompt: str, user_prompt: str) -> DailyBatch:
+def _generate_batch_with_gemini(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    schema_cls: type[BaseModel] = DailyBatch,
+) -> BaseModel:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or api_key == "your_gemini_api_key_here":
         raise RuntimeError("GEMINI_API_KEY is missing.")
@@ -388,20 +440,25 @@ def _generate_batch_with_gemini(system_prompt: str, user_prompt: str) -> DailyBa
                 config=types.GenerateContentConfig(
                     system_instruction=system_prompt,
                     response_mime_type="application/json",
-                    response_schema=DailyBatch,
+                    response_schema=schema_cls,
                     temperature=0.8,
                 ),
             )
-            if response.parsed is not None and isinstance(response.parsed, DailyBatch):
+            if response.parsed is not None and isinstance(response.parsed, schema_cls):
                 return response.parsed
-            return DailyBatch.model_validate_json(_extract_json_payload(response.text or ""))
+            return schema_cls.model_validate_json(_extract_json_payload(response.text or ""))
         except Exception as exc:
             last_err = exc
             logger.warning(redact_secrets(f"Gemini model '{model_id}' attempt failed: {exc}"))
     raise RuntimeError(redact_secrets(f"Gemini batch generation failed: {last_err}"))
 
 
-def _generate_batch_with_cloudflare(system_prompt: str, user_prompt: str) -> DailyBatch:
+def _generate_batch_with_cloudflare(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    schema_cls: type[BaseModel] = DailyBatch,
+) -> BaseModel:
     acct = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
     token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
     if not acct or not token:
@@ -413,7 +470,7 @@ def _generate_batch_with_cloudflare(system_prompt: str, user_prompt: str) -> Dai
     endpoint = nasa_provider.validate_nasa_url(
         f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/run/{model}"
     )
-    schema_hint = json.dumps(DailyBatch.model_json_schema(), ensure_ascii=False)
+    schema_hint = json.dumps(_compact_json_schema(schema_cls), separators=(",", ":"), ensure_ascii=False)
     resp = nasa_provider.safe_visual_request(
         "POST",
         endpoint,
@@ -424,9 +481,8 @@ def _generate_batch_with_cloudflare(system_prompt: str, user_prompt: str) -> Dai
                     "role": "user",
                     "content": (
                         f"{user_prompt}\n\n"
-                        "CRITICAL: Return strictly a raw JSON object (no markdown fences) matching DailyBatch, "
-                        "with EXACTLY 5 objects in 'shorts' (video_index 1..5).\n\n"
-                        f"Required JSON Schema:\n{schema_hint}"
+                        f"CRITICAL: Return strictly raw JSON matching {schema_cls.__name__} (no markdown fences).\n"
+                        f"Schema:{schema_hint}"
                     ),
                 },
             ],
@@ -445,23 +501,28 @@ def _generate_batch_with_cloudflare(system_prompt: str, user_prompt: str) -> Dai
         resp.close()
     raw = (payload.get("result") or {}).get("response")
     if isinstance(raw, dict):
-        return DailyBatch.model_validate(raw)
-    return DailyBatch.model_validate_json(_extract_json_payload(str(raw or "")))
+        return schema_cls.model_validate(raw)
+    return schema_cls.model_validate_json(_extract_json_payload(str(raw or "")))
 
 
-def _generate_batch_with_ollama(system_prompt: str, user_prompt: str) -> DailyBatch:
+def _generate_batch_with_ollama(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    schema_cls: type[BaseModel] = DailyBatch,
+) -> BaseModel:
     import requests
 
     base_url = (os.getenv("OLLAMA_BASE_URL", "").strip() or OLLAMA_DEFAULT_BASE_URL).rstrip("/")
     model_id = os.getenv("OLLAMA_MODEL", "qwen2.5:14b").strip() or "qwen2.5:14b"
-    schema_hint = json.dumps(DailyBatch.model_json_schema(), ensure_ascii=False)
+    schema_hint = json.dumps(_compact_json_schema(schema_cls), separators=(",", ":"), ensure_ascii=False)
     resp = requests.post(
         f"{base_url}/v1/chat/completions",
         json={
             "model": model_id,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"{user_prompt}\n\nRequired JSON Schema:\n{schema_hint}"},
+                {"role": "user", "content": f"{user_prompt}\n\nSchema:{schema_hint}"},
             ],
             "response_format": {"type": "json_object"},
             "temperature": 0.7,
@@ -475,46 +536,36 @@ def _generate_batch_with_ollama(system_prompt: str, user_prompt: str) -> DailyBa
     finally:
         resp.close()
     content = data["choices"][0]["message"]["content"]
-    return DailyBatch.model_validate_json(_extract_json_payload(content))
+    return schema_cls.model_validate_json(_extract_json_payload(content))
 
 
-def generate_daily_batch(
-    apod_records: list[dict[str, str]],
-    recent_topics: list[str],
-) -> DailyBatch:
-    """
-    Generate 5 fact-grounded Space Shorts using Groq (default) with automatic Gemini
-    (AQ.-safe explicit routing) and optional offline Ollama fallback.
-    """
-    system_prompt = (
+def _core_director_system_prompt(count_label: str) -> str:
+    return (
         "You are an elite YouTube Shorts Creative Director and Astrophysicist Fact-Checker. "
-        "Generate 5 unique faceless Space/Astrophysics Shorts grounded in the provided NASA records:\n"
-        "- Shorts 1-4 MUST have genre='Real Science' (100% scientifically verified) mixing real NASA footage "
-        "with AI-imagined physics visualizations (tidal disruption, black hole accretion, planetary storms).\n"
-        "- Short 5 MUST have genre='Hard Sci-Fi' (speculative thought experiment grounded in real physics).\n"
-        "- Assign visual_style='High-Budget 3D Anime UE5 Cel-Shaded PBR' to Short 5 AND 1-2 of the Real Science Shorts; "
+        f"Generate {count_label} completely unique Space/Astrophysics Shorts grounded in the provided NASA records:\n"
+        "- In every daily batch of 5: Shorts 1-4 MUST have genre='Real Science' mixing real NASA footage "
+        "with AI-imagined physics visualizations; Short 5 MUST have genre='Hard Sci-Fi' (a fresh, NEVER-REPEATED speculative physics premise).\n"
+        "- Assign visual_style='High-Budget 3D Anime UE5 Cel-Shaded PBR' to Short 5 and 1-2 Real Science Shorts; "
         "assign visual_style='Photorealistic IMAX Deep Space VFX' to the remaining Real Science Shorts.\n"
-        "- For each Short, generate a concise style_bible string specifying fixed lighting, camera lens, color palette, "
-        "and rendering style matching its visual_style, plus a distinct seed_offset.\n"
-        "- For every Short, write 5-6 detailed 9:16 vertical scene_image_prompts describing distinct camera angles and cosmic moments.\n"
-        "- Set contains_synthetic_media=true for Photorealistic IMAX Deep Space VFX AI scenes, and false for 3D Anime or pure NASA.\n"
-        "- Every narration_script MUST be 95-135 words and open with 'What if...', 'Suppose...', or 'What would happen if...'.\n"
-        "- nasa_search_queries MUST be short 1-2 word NASA Image Library terms.\n"
-        "- Return strictly valid JSON matching the DailyBatch schema.\n"
-        "- No tragedies, hoaxes, or fake clickbait.\n"
-        "- YOUTUBE SEO RULES: Craft a high-CTR curiosity-gap title (<= 55 chars) leading with the core astrophysics/space keyword; "
-        "write a keyword-rich 2-3 sentence description that expands on the hook, includes NASA/JPL attribution, and ends with "
-        "4-5 targeted hashtags including #Shorts #Space #Astrophysics #Astronomy; and provide 12-15 high-volume YouTube search tags "
-        "mixing broad terms (space, astrophysics, nasa, cosmos) and long-tail topic keywords."
-    )
-    user_prompt = (
-        f"Recent NASA APOD records:\n{json.dumps(apod_records, indent=2)}\n\n"
-        f"Recently covered topics (DO NOT REPEAT):\n{json.dumps(recent_topics[-60:])}\n\n"
-        "Output 5 unique Space Shorts matching the DailyBatch schema."
+        "- Provide a distinct seed_offset and concise style_bible (lighting, lens, palette).\n"
+        "- TARGET RUNTIME = 80 SECONDS: Every narration_script MUST be 175-215 spoken words (~75-85s spoken length), "
+        "open immediately with 'What if...', 'Suppose...', 'What would happen if...', or 'Imagine...', "
+        "and NEVER use AI-slop filler ('in this short', 'you'll watch', 'the animation bridges', 'buckle up', 'mind-blowing', 'let's dive in').\n"
+        "- CHRONOLOGICAL VISUAL BEATS: For every Short, write 8-10 specific, non-repetitive 9:16 scene_image_prompts "
+        "that strictly match the unfolding timeline of narration_script from opening hook to climax.\n"
+        "- Provide 3-5 concrete 1-3 word NASA image/video search terms matching the exact cosmic phenomenon.\n"
+        "- Never repeat any topic in the recent exclusion list. No tragedies, hoaxes, or clickbait.\n"
+        "- YOUTUBE SEO: High-CTR title (<= 55 chars), keyword-rich 2-3 sentence description with NASA/JPL credit + #Shorts #Space #Astrophysics #Astronomy, and 12-15 targeted tags."
     )
 
+
+def _run_llm_fallback_chain(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    schema_cls: type[BaseModel] = DailyBatch,
+) -> BaseModel:
     preferred = os.getenv("LLM_PROVIDER", "groq").strip().lower() or "groq"
-    order: list[str]
     if preferred == "ollama":
         order = ["ollama", "groq", "gemini", "cloudflare"]
     elif preferred == "gemini":
@@ -535,13 +586,71 @@ def generate_daily_batch(
     errors: list[str] = []
     for name in order:
         try:
-            return runners[name](system_prompt, user_prompt)
+            return runners[name](system_prompt, user_prompt, schema_cls=schema_cls)
         except Exception as exc:
             msg = redact_secrets(f"{name}: {exc}")
             logger.warning(f"LLM provider fallback from {msg}")
             errors.append(msg)
 
     raise RuntimeError("All configured LLM providers failed: " + " | ".join(errors))
+
+
+def generate_daily_batch(
+    apod_records: list[dict[str, str]],
+    recent_topics: list[str],
+) -> DailyBatch:
+    """
+    Generate 5 fact-grounded ~80s Space Shorts using Groq (default) with Gemini,
+    Cloudflare Workers AI, and optional offline Ollama fallbacks.
+    """
+    compact_apod = [
+        {"date": r.get("date", ""), "title": r.get("title", ""), "summary": r.get("explanation", "")[:200]}
+        for r in apod_records[:4]
+    ]
+    system_prompt = _core_director_system_prompt("a 5-Short batch")
+    user_prompt = (
+        f"Recent NASA APOD:\n{json.dumps(compact_apod, ensure_ascii=False)}\n\n"
+        f"Recently covered topics (DO NOT REPEAT OR PARAPHRASE ANY):\n{json.dumps(recent_topics[-80:], ensure_ascii=False)}\n\n"
+        "Output 1 DailyBatch with EXACTLY 5 completely distinct Space Shorts (video_index 1..5)."
+    )
+    return _run_llm_fallback_chain(system_prompt, user_prompt, schema_cls=DailyBatch)
+
+
+def generate_multi_day_catchup_batches(
+    apod_records: list[dict[str, str]],
+    recent_topics: list[str],
+    day_count: int,
+) -> list[DailyBatch]:
+    """Generate multiple missed DailyBatches in a single batched LLM call to minimize token usage."""
+    count = max(1, min(int(day_count), 3))
+    if count == 1:
+        return [generate_daily_batch(apod_records, recent_topics)]
+
+    compact_apod = [
+        {"date": r.get("date", ""), "title": r.get("title", ""), "summary": r.get("explanation", "")[:180]}
+        for r in apod_records[:4]
+    ]
+    system_prompt = _core_director_system_prompt(f"{count} daily batches (5 distinct Shorts each)")
+    user_prompt = (
+        f"Recent NASA APOD:\n{json.dumps(compact_apod, ensure_ascii=False)}\n\n"
+        f"Recently covered topics (DO NOT REPEAT OR PARAPHRASE ANY across ANY day):\n{json.dumps(recent_topics[-80:], ensure_ascii=False)}\n\n"
+        f"Output CatchupBatchPlan with EXACTLY {count} DailyBatch objects in 'batches' ({count * 5} completely unique Shorts total)."
+    )
+    try:
+        plan = _run_llm_fallback_chain(system_prompt, user_prompt, schema_cls=CatchupBatchPlan)
+        if len(plan.batches) >= count:
+            logger.success(f"Single-call catch-up generated all {count} batches ({count * 5} Shorts) cleanly.")
+            return list(plan.batches[:count])
+    except Exception as exc:
+        logger.warning(redact_secrets(f"Single-call multi-day catch-up fell back to per-day generation ({exc})."))
+
+    batches: list[DailyBatch] = []
+    seen = list(recent_topics)
+    for _ in range(count):
+        b = generate_daily_batch(apod_records, seen)
+        batches.append(b)
+        seen.extend(s.topic for s in b.shorts)
+    return batches
 
 
 # ---------------------------------------------------------------------------
@@ -786,12 +895,12 @@ def render_short_mp4(
     out_mp4 = video_dir / out_name
     durations = [_probe_clip_duration(p, video_dir) for p in clip_paths] if len(clip_paths) >= 2 else []
     use_xfade = (
-        2 <= len(clip_paths) <= 12
+        2 <= len(clip_paths) <= 24
         and all(d is not None and d >= 2.0 for d in durations)
     )
 
     if use_xfade:
-        fade_sec = 0.25
+        fade_sec = 0.30
         inputs: list[str] = []
         for p in clip_paths:
             inputs.extend(["-i", p.name])
@@ -799,7 +908,7 @@ def render_short_mp4(
         sfx_idx = len(clip_paths) + 1
         inputs.extend(["-i", voice_path.name, "-stream_loop", "-1", "-i", sfx_path.name])
 
-        transitions = ("fadeblack", "wipeleft", "smoothup", "radial", "slideright", "circleopen", "wipeup")
+        transitions = ("smoothleft", "fadeblack", "dissolve", "wipeleft", "smoothup", "slideright")
         filter_parts: list[str] = [
             f"[{i}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=60,format=yuv420p,setsar=1,settb=AVTB[v{i}]"
             for i in range(len(clip_paths))
@@ -817,7 +926,7 @@ def render_short_mp4(
 
         filter_parts.extend(
             [
-                f"[{prev_label}]tpad=stop_mode=clone:stop_duration=30,eq=contrast=1.04:saturation=1.08,ass={ass_path.name}[vout]",
+                f"[{prev_label}]tpad=stop_mode=clone:stop_duration=3,eq=contrast=1.04:saturation=1.08,ass={ass_path.name}[vout]",
                 f"[{voice_idx}:a]aresample=48000,asplit=2[vo_mix][vo_sc]",
                 f"[{sfx_idx}:a]aresample=48000,volume=0.35[sfx_raw]",
                 "[sfx_raw][vo_sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[sfx_ducked]",
@@ -869,8 +978,9 @@ def run_batch(
     dry_run: bool = False,
     target_date_str: str | None = None,
     start_offset_hours: int = 1,
+    pre_generated_batch: DailyBatch | None = None,
 ) -> Path:
-    """Execute the full 5-Short daily batch workflow and return batch_plan.json path."""
+    """Execute the full 5-Short (~80s) daily batch workflow, analyze for AI slop, and return batch_plan.json."""
     load_dotenv()
     DAILY_BATCHES_DIR.mkdir(parents=True, exist_ok=True)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -887,106 +997,133 @@ def run_batch(
     history = load_topic_history(history_path)
     recent_topics = [h.get("topic", "") for h in history if h.get("topic")]
 
-    apod_records = nasa_provider.fetch_nasa_apod_records(limit=5)
-    batch = generate_daily_batch(apod_records, recent_topics)
+    with nasa_provider.nasa_batch_session():
+        if pre_generated_batch is not None:
+            batch = pre_generated_batch
+        else:
+            apod_records = nasa_provider.fetch_nasa_apod_records(limit=5)
+            batch = generate_daily_batch(apod_records, recent_topics)
 
-    voice_id = os.getenv("KOKORO_VOICE", "am_michael").strip() or "am_michael"
-    whisper_model = None if dry_run else WhisperModel("base.en", device="cpu", compute_type="int8")
+        voice_id = os.getenv("KOKORO_VOICE", "am_michael").strip() or "am_michael"
+        whisper_model = None if dry_run else WhisperModel("base.en", device="cpu", compute_type="int8")
 
-    plan_items: list[dict] = []
-    try:
-        with sd_cpp_provider.wan_server_session():
-            for short in batch.shorts:
-                slug = re.sub(r"[^a-z0-9_]+", "_", short.topic.lower())[:32].strip("_") or f"short_{short.video_index}"
-                video_dir = Path(
-                    file_security.resolve_path_within_directory(
-                        str(DAILY_BATCHES_DIR),
-                        str(batch_dir / f"short_{short.video_index:02d}_{slug}"),
-                        require_file=False,
+        plan_items: list[dict] = []
+        try:
+            with sd_cpp_provider.wan_server_session():
+                for short in batch.shorts:
+                    if _is_duplicate_topic(short.topic, recent_topics):
+                        logger.warning(f"Topic similarity alert against history: '{short.topic}'")
+                    recent_topics.append(short.topic)
+
+                    slug = re.sub(r"[^a-z0-9_]+", "_", short.topic.lower())[:32].strip("_") or f"short_{short.video_index}"
+                    video_dir = Path(
+                        file_security.resolve_path_within_directory(
+                            str(DAILY_BATCHES_DIR),
+                            str(batch_dir / f"short_{short.video_index:02d}_{slug}"),
+                            require_file=False,
+                        )
                     )
-                )
-                video_dir.mkdir(parents=True, exist_ok=True)
+                    video_dir.mkdir(parents=True, exist_ok=True)
 
-                if dry_run:
-                    effective_mode = hybrid_visual.resolve_visual_mode()
-                    planned_ai = effective_mode != "nasa_only" and short.visual_source_mix != "nasa_only"
+                    if dry_run:
+                        effective_mode = hybrid_visual.resolve_visual_mode()
+                        planned_ai = effective_mode != "nasa_only" and short.visual_source_mix != "nasa_only"
+                        item_dict = short.model_dump()
+                        item_dict["contains_synthetic_media"] = compute_contains_synthetic_media(
+                            visual_style=short.visual_style,
+                            style_bible=short.style_bible,
+                            used_ai_visuals=planned_ai,
+                        )
+                        item_dict["visual_provider"] = effective_mode
+                        item_dict["output_mp4"] = str(video_dir / f"short_{short.video_index:02d}_final.mp4")
+                        plan_items.append(item_dict)
+                        continue
+
+                    voice_wav = video_dir / "voiceover.wav"
+                    sub_maker = voice.kokoro_tts(short.narration_script, voice_id, str(voice_wav))
+                    if sub_maker is None or not voice_wav.exists():
+                        raise RuntimeError(f"Kokoro TTS failed for Short #{short.video_index}")
+
+                    import soundfile as sf
+
+                    audio_data, sr = sf.read(str(voice_wav), dtype="float32")
+                    duration_sec = float(len(audio_data) / sr)
+
+                    ass_path = build_whisper_ass_captions(
+                        whisper_model,
+                        voice_wav,
+                        video_dir / "captions.ass",
+                        video_dir,
+                        script_text=short.narration_script,
+                    )
+                    vis_result = hybrid_visual.download_visual_materials(
+                        task_id=f"{today_str}-{short.video_index}",
+                        search_terms=short.nasa_search_queries,
+                        output_dir=str(video_dir),
+                        audio_duration=duration_sec,
+                        max_clip_duration=5,
+                        scene_prompts=short.scene_image_prompts,
+                        visual_style=short.visual_style,
+                        style_bible=short.style_bible,
+                        base_seed=42000 + short.seed_offset,
+                        camera_shake=(short.sfx_mood in ("explosion", "riser")),
+                        prefer_ai_only=(short.genre == "Hard Sci-Fi" or short.visual_source_mix == "ai_heavy_anime"),
+                        topic=short.topic,
+                    )
+                    clip_paths = [Path(c) for c in vis_result.clip_paths]
+                    sfx_path = resolve_sfx_bed(short.sfx_mood, video_dir)
+                    out_mp4 = render_short_mp4(
+                        clip_paths=clip_paths,
+                        voice_path=voice_wav,
+                        sfx_path=sfx_path,
+                        ass_path=ass_path,
+                        duration_sec=duration_sec,
+                        video_dir=video_dir,
+                        out_name=f"short_{short.video_index:02d}_final.mp4",
+                    )
                     item_dict = short.model_dump()
                     item_dict["contains_synthetic_media"] = compute_contains_synthetic_media(
                         visual_style=short.visual_style,
                         style_bible=short.style_bible,
-                        used_ai_visuals=planned_ai,
+                        used_ai_visuals=vis_result.used_ai_visuals,
                     )
-                    item_dict["visual_provider"] = effective_mode
-                    item_dict["output_mp4"] = str(video_dir / f"short_{short.video_index:02d}_final.mp4")
+                    item_dict["visual_provider"] = vis_result.provider_used
+                    item_dict["ai_scene_count"] = len(vis_result.ai_clip_paths)
+                    item_dict["nasa_clip_count"] = len(vis_result.nasa_clip_paths)
+                    item_dict["output_mp4"] = str(out_mp4)
                     plan_items.append(item_dict)
-                    continue
-
-                voice_wav = video_dir / "voiceover.wav"
-                sub_maker = voice.kokoro_tts(short.narration_script, voice_id, str(voice_wav))
-                if sub_maker is None or not voice_wav.exists():
-                    raise RuntimeError(f"Kokoro TTS failed for Short #{short.video_index}")
-
-                import soundfile as sf
-
-                audio_data, sr = sf.read(str(voice_wav), dtype="float32")
-                duration_sec = float(len(audio_data) / sr)
-
-                ass_path = build_whisper_ass_captions(
-                    whisper_model,
-                    voice_wav,
-                    video_dir / "captions.ass",
-                    video_dir,
-                    script_text=short.narration_script,
-                )
-                vis_result = hybrid_visual.download_visual_materials(
-                    task_id=f"{today_str}-{short.video_index}",
-                    search_terms=short.nasa_search_queries,
-                    output_dir=str(video_dir),
-                    audio_duration=duration_sec,
-                    max_clip_duration=4,
-                    scene_prompts=short.scene_image_prompts,
-                    visual_style=short.visual_style,
-                    style_bible=short.style_bible,
-                    base_seed=42000 + short.seed_offset,
-                    camera_shake=(short.sfx_mood in ("explosion", "riser")),
-                    prefer_ai_only=(short.genre == "Hard Sci-Fi" or short.visual_source_mix == "ai_heavy_anime"),
-                )
-                clip_paths = [Path(c) for c in vis_result.clip_paths]
-                sfx_path = resolve_sfx_bed(short.sfx_mood, video_dir)
-                out_mp4 = render_short_mp4(
-                    clip_paths=clip_paths,
-                    voice_path=voice_wav,
-                    sfx_path=sfx_path,
-                    ass_path=ass_path,
-                    duration_sec=duration_sec,
-                    video_dir=video_dir,
-                    out_name=f"short_{short.video_index:02d}_final.mp4",
-                )
-                item_dict = short.model_dump()
-                item_dict["contains_synthetic_media"] = compute_contains_synthetic_media(
-                    visual_style=short.visual_style,
-                    style_bible=short.style_bible,
-                    used_ai_visuals=vis_result.used_ai_visuals,
-                )
-                item_dict["visual_provider"] = vis_result.provider_used
-                item_dict["ai_scene_count"] = len(vis_result.ai_clip_paths)
-                item_dict["nasa_clip_count"] = len(vis_result.nasa_clip_paths)
-                item_dict["output_mp4"] = str(out_mp4)
-                plan_items.append(item_dict)
-    finally:
-        # Unload all GPU diffusion weights & clear CUDA caches before exiting so other GPU workloads get 100% VRAM.
-        whisper_model = None
-        sd_cpp_provider.release_gpu_memory()
-
-    if not dry_run:
-        plan_items = youtube_uploader.upload_daily_batch(
-            batch_items=plan_items,
-            state_dir=STATE_DIR,
-            start_offset_hours=start_offset_hours,
-        )
+        finally:
+            # Unload all GPU diffusion weights & clear CUDA caches before exiting so other GPU workloads get 100% VRAM.
+            whisper_model = None
+            sd_cpp_provider.release_gpu_memory()
 
     plan_path = batch_dir / "batch_plan.json"
     plan_path.write_text(json.dumps({"date_utc": today_str, "shorts": plan_items}, indent=2), encoding="utf-8")
+
+    if not dry_run:
+        # Pre-upload quality audit
+        pre_results = video_analyzer.analyze_batch_directory(batch_dir, state_dir=STATE_DIR)
+        min_pub_score = int(os.getenv("PUBLISH_MIN_SCORE", "0") or 0)
+        to_upload = []
+        for idx, item in enumerate(plan_items):
+            res = pre_results[idx] if idx < len(pre_results) else None
+            if res is not None:
+                item["analysis_score"] = res.quality_score
+                item["analysis_verdict"] = res.verdict
+                item["analysis_issues"] = res.issues
+            if min_pub_score > 0 and res is not None and res.quality_score < min_pub_score:
+                logger.warning(f"Skipping upload of '{item['title']}' (score {res.quality_score} < PUBLISH_MIN_SCORE={min_pub_score})")
+                continue
+            to_upload.append(item)
+
+        youtube_uploader.upload_daily_batch(
+            batch_items=to_upload,
+            state_dir=STATE_DIR,
+            start_offset_hours=start_offset_hours,
+        )
+        plan_path.write_text(json.dumps({"date_utc": today_str, "shorts": plan_items}, indent=2), encoding="utf-8")
+        # Post-upload audit (saves analysis_report.json with final YouTube IDs and flags AI slop)
+        video_analyzer.analyze_batch_directory(batch_dir, state_dir=STATE_DIR)
 
     for short in batch.shorts:
         history.append({"date": today_str, "topic": short.topic, "genre": short.genre})
@@ -1015,8 +1152,10 @@ def _latest_completed_batch_date() -> dt.date | None:
 
 
 def run_catchup_batches(dry_run: bool = False, max_days: int = 3) -> list[Path]:
-    """Generate and schedule any missed daily batches up through today (capped safely)."""
+    """Generate and schedule any missed daily batches using single-call LLM + shared NASA pool."""
     load_dotenv()
+    DAILY_BATCHES_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     today_date = dt.datetime.now(dt.timezone.utc).date()
     last_date = _latest_completed_batch_date()
     if last_date is None or last_date >= today_date:
@@ -1031,17 +1170,35 @@ def run_catchup_batches(dry_run: bool = False, max_days: int = 3) -> list[Path]:
         start_date = today_date - dt.timedelta(days=capped - 1)
         dates_to_run = [start_date + dt.timedelta(days=offset) for offset in range(capped)]
 
+    pending_dates = [
+        d.strftime("%Y-%m-%d")
+        for d in dates_to_run
+        if not (DAILY_BATCHES_DIR / d.strftime("%Y-%m-%d") / "batch_plan.json").exists()
+    ]
+    if not pending_dates:
+        logger.info("Catch-up: all target dates already have batch_plan.json.")
+        return []
+
+    history = load_topic_history(STATE_DIR / "topic_history.json")
+    recent_topics = [h.get("topic", "") for h in history if h.get("topic")]
+
     completed: list[Path] = []
-    for idx, batch_date in enumerate(dates_to_run):
-        date_str = batch_date.strftime("%Y-%m-%d")
-        if (DAILY_BATCHES_DIR / date_str / "batch_plan.json").exists():
-            logger.info(f"Catch-up: skipping {date_str} (batch_plan.json already exists).")
-            continue
-        offset_hours = 1 + (20 * len(completed))
-        logger.info(f"Catch-up: generating batch for {date_str} (publish offset +{offset_hours}h)...")
-        completed.append(
-            run_batch(dry_run=dry_run, target_date_str=date_str, start_offset_hours=offset_hours)
+    with nasa_provider.nasa_batch_session():
+        apod_records = nasa_provider.fetch_nasa_apod_records(limit=5)
+        pre_batches = generate_multi_day_catchup_batches(
+            apod_records, recent_topics, day_count=len(pending_dates)
         )
+        for idx, date_str in enumerate(pending_dates):
+            offset_hours = 1 + (20 * len(completed))
+            logger.info(f"Catch-up: running batch for {date_str} (publish offset +{offset_hours}h)...")
+            completed.append(
+                run_batch(
+                    dry_run=dry_run,
+                    target_date_str=date_str,
+                    start_offset_hours=offset_hours,
+                    pre_generated_batch=pre_batches[idx] if idx < len(pre_batches) else None,
+                )
+            )
     return completed
 
 
@@ -1051,9 +1208,28 @@ def main() -> int:
     parser.add_argument(
         "--catchup",
         action="store_true",
-        help="Generate missed daily batches since the last run and stagger scheduled YouTube publish times",
+        help="Generate missed daily batches since the last run in one shared session",
+    )
+    parser.add_argument(
+        "--analyze",
+        nargs="?",
+        const="ALL",
+        default=None,
+        help="Analyze generated/uploaded batches for AI slop, freezes, and frame repetition (optionally pass YYYY-MM-DD)",
     )
     args = parser.parse_args()
+    if args.analyze is not None:
+        load_dotenv()
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        targets = (
+            sorted(p for p in DAILY_BATCHES_DIR.iterdir() if p.is_dir() and not p.name.startswith("_"))
+            if args.analyze == "ALL"
+            else [DAILY_BATCHES_DIR / args.analyze]
+        )
+        for bdir in targets:
+            if bdir.is_dir():
+                video_analyzer.analyze_batch_directory(bdir, state_dir=STATE_DIR)
+        return 0
     if args.catchup:
         plans = run_catchup_batches(dry_run=args.dry_run)
         logger.success(f"Catch-up Space Shorts batches complete -> {[str(p) for p in plans]}")

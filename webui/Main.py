@@ -9672,11 +9672,24 @@ def _render_generation_controls(
 
 
 def _render_application():
-    """Render top bar, dialogs, settings form, and task output in fixed order."""
+    """Render top bar, dialogs, Space Shorts Dashboard, or classic settings form."""
     _render_top_bar()
 
     if st.session_state.get("settings_dialog_open", False):
         _render_settings_dialog()
+
+    workspace_view = st.radio(
+        "Workspace View",
+        ["Space Shorts Dashboard", "Classic Single-Video Studio"],
+        horizontal=True,
+        key="mpt_workspace_view_selector",
+        label_visibility="collapsed",
+    )
+    if workspace_view == "Space Shorts Dashboard":
+        from webui import space_dashboard
+
+        space_dashboard.render_space_dashboard()
+        return
 
     if _apply_pending_settings_preset():
         st.success(tr("Settings Preset Imported"))

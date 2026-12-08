@@ -761,21 +761,51 @@ def generate_wan_video_with_sd_cpp(
             raw_avi.unlink(missing_ok=True)
 
 
+def build_smooth_ken_burns_vf(
+    duration_sec: float,
+    motion_index: int = 0,
+    camera_shake: bool = False,
+) -> str:
+    """Build supersampled 2160x3840->1080x1920@60fps sinusoidal Ken Burns FFmpeg filter."""
+    dur = max(3.0, min(float(duration_sec), 8.0))
+    frames = max(60, int(round(dur * 60)))
+    ease = f"0.5*(1-cos(PI*on/{frames}))"
+    variant = motion_index % 4
+    if variant == 0:
+        zp = f"zoompan=z='1.0+0.16*({ease})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
+    elif variant == 1:
+        zp = f"zoompan=z='1.18-0.16*({ease})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
+    elif variant == 2:
+        zp = f"zoompan=z='1.14':x='(iw-iw/zoom)*({ease})':y='(ih-ih/zoom)*(0.35+0.3*({ease}))':d={frames}:s=1080x1920:fps=60"
+    else:
+        zp = f"zoompan=z='1.14':x='(iw-iw/zoom)*(1-({ease}))':y='(ih-ih/zoom)*(0.65-0.3*({ease}))':d={frames}:s=1080x1920:fps=60"
+    shake_crop = (
+        "scale=1120:1992,crop=1080:1920:x='20+5*sin(t*4.2)':y='36+5*cos(t*3.5)',"
+        if camera_shake
+        else ""
+    )
+    return (
+        "scale=2160:3840:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop=2160:3840,{zp},{shake_crop}eq=contrast=1.03:saturation=1.06,setsar=1"
+    )
+
+
 def generate_scene_with_sd_cpp(
     *,
     prompt: str,
     dest_mp4: Path,
     allowed_root: Path,
-    clip_duration: int = 4,
+    clip_duration: int = 5,
     seed: int = 42000,
     camera_shake: bool = False,
     motion_index: int = 0,
     models_root: Path | None = None,
+    prefer_wan: bool = True,
 ) -> Path:
     """
     Render one vertical 1080x1920@60fps MP4 clip locally via stable-diffusion.cpp.
-    Uses Wan2.2 / Wan2.1 true multi-frame video generation when SD_CPP_VIDEO_ENABLED=true;
-    otherwise generates a FLUX.1-schnell keyframe PNG and animates via varied 60fps Ken Burns motion.
+    Uses Wan2.2 / Wan2.1 true multi-frame video generation when prefer_wan and SD_CPP_VIDEO_ENABLED=true;
+    otherwise generates a FLUX.1-schnell keyframe PNG and animates via supersampled 60fps Ken Burns motion.
     """
     root = (models_root or get_models_root()).resolve()
     safe_mp4 = Path(
@@ -786,7 +816,11 @@ def generate_scene_with_sd_cpp(
     safe_mp4.parent.mkdir(parents=True, exist_ok=True)
 
     video_enabled = os.getenv("SD_CPP_VIDEO_ENABLED", "false").strip().lower() == "true"
-    wan_model = resolve_preset_model_path("wan_video", models_root=root) if video_enabled else None
+    wan_model = (
+        resolve_preset_model_path("wan_video", models_root=root)
+        if (prefer_wan and video_enabled)
+        else None
+    )
     if wan_model is not None:
         return generate_wan_video_with_sd_cpp(
             prompt=prompt,
@@ -827,33 +861,13 @@ def generate_scene_with_sd_cpp(
         if not raw_output.exists():
             raise RuntimeError(f"sd-cli finished without producing expected output: {raw_output.name}")
 
-        dur = max(3, min(int(clip_duration), 8))
-        frames = dur * 60
-        variant = motion_index % 4
-        if variant == 0:
-            zp = f"zoompan=z='min(zoom+0.0008,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
-        elif variant == 1:
-            zp = f"zoompan=z='if(lte(zoom,1.0),1.18,max(1.0,zoom-0.0008))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
-        elif variant == 2:
-            zp = f"zoompan=z='1.12':x='min(iw-iw/zoom,on*0.7)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
-        else:
-            zp = f"zoompan=z='1.12':x='max(0,(iw-iw/zoom)-on*0.7)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
-
-        shake_crop = (
-            "scale=1120:1992,crop=1080:1920:x='20+6*sin(t*4.5)':y='36+6*cos(t*3.7)',"
-            if camera_shake
-            else ""
-        )
-        vf = (
-            "scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,"
-            f"{zp},{shake_crop}eq=contrast=1.03:saturation=1.06,setsar=1"
-        )
+        vf = build_smooth_ken_burns_vf(clip_duration, motion_index=motion_index, camera_shake=camera_shake)
         run_ffmpeg_with_nvenc_fallback(
             input_args=["-loop", "1", "-i", raw_output.name],
             vf_or_filter=["-vf", vf],
             output_args=["-t", f"{float(clip_duration):.2f}", "-r", "60", "-an", safe_mp4.name],
             cwd=safe_mp4.parent,
-            timeout=120,
+            timeout=150,
         )
         return safe_mp4
     finally:
@@ -861,22 +875,41 @@ def generate_scene_with_sd_cpp(
             raw_output.unlink(missing_ok=True)
 
 
+def _select_hero_indices(total: int, budget: int) -> set[int]:
+    """Spread Wan2.2 hero slots evenly (hook #1, mid-climax, finale) instead of bunching at start."""
+    if budget <= 0 or total <= 0:
+        return set()
+    if budget >= total:
+        return set(range(1, total + 1))
+    indices = {1}
+    if budget >= 2 and total >= 3:
+        indices.add(max(2, (total // 2) + 1))
+    for k in range(2, total + 1):
+        if len(indices) >= budget:
+            break
+        indices.add(k)
+    return indices
+
+
 def download_sd_cpp_videos(
     *,
     task_id: str,
     prompts: list[str],
     output_dir: str,
-    clip_duration: int = 4,
+    clip_duration: int = 5,
     base_seed: int = 42000,
     camera_shake: bool = False,
     models_root: Path | None = None,
 ) -> list[str]:
-    """Generate vertical 1080x1920@60fps clips via stable-diffusion.cpp if validated weights exist."""
+    """Generate up to 10 vertical 1080x1920@60fps clips via stable-diffusion.cpp."""
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
+    target_prompts = prompts[:10]
+    wan_budget = max(0, min(10, int(os.getenv("SD_CPP_WAN_CLIPS_PER_SHORT", "2"))))
+    hero_slots = _select_hero_indices(len(target_prompts), wan_budget)
     clips: list[str] = []
 
-    for idx, raw_prompt in enumerate(prompts[:6], start=1):
+    for idx, raw_prompt in enumerate(target_prompts, start=1):
         dest_mp4 = out_root / f"sdcpp_{idx:02d}.mp4"
         try:
             rendered = generate_scene_with_sd_cpp(
@@ -888,6 +921,7 @@ def download_sd_cpp_videos(
                 camera_shake=camera_shake,
                 motion_index=idx - 1,
                 models_root=models_root,
+                prefer_wan=(idx in hero_slots),
             )
             clips.append(str(rendered))
         except Exception as exc:

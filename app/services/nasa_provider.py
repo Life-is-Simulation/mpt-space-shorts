@@ -11,14 +11,16 @@ Security guardrails:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import random
 import re
 import subprocess
+import threading
 import uuid
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
@@ -196,8 +198,71 @@ def safe_download_nasa_file(url: str, dest_path: Path, allowed_root: Path) -> Pa
         resp.close()
 
 
+_BATCH_CACHE_LOCK = threading.Lock()
+_BATCH_SESSION_ACTIVE = False
+_BATCH_APOD_CACHE: list[dict[str, str]] | None = None
+_BATCH_SEARCH_CACHE: dict[str, list[dict]] = {}
+_BATCH_ASSET_CACHE: dict[str, tuple[str | None, str | None]] = {}
+_BATCH_SESSION_USED_IDS: set[str] = set()
+
+_NASA_JUNK_WORDS = frozenset(
+    {
+        "chart", "graph", "plot", "diagram", "infographic", "press conference",
+        "portrait", "headshot", "selfie", "interview", "ceremony", "logo",
+        "poster", "banner", "table", "spectrum", "histogram",
+    }
+)
+
+
+@contextmanager
+def nasa_batch_session() -> Iterator[None]:
+    """Share APOD, NASA query search results, and used IDs across a batch/catch-up run (re-entrant)."""
+    global _BATCH_SESSION_ACTIVE, _BATCH_APOD_CACHE
+    with _BATCH_CACHE_LOCK:
+        is_outer = not _BATCH_SESSION_ACTIVE
+        if is_outer:
+            _BATCH_SESSION_ACTIVE = True
+            _BATCH_APOD_CACHE = None
+            _BATCH_SEARCH_CACHE.clear()
+            _BATCH_ASSET_CACHE.clear()
+            _BATCH_SESSION_USED_IDS.clear()
+    try:
+        yield
+    finally:
+        if is_outer:
+            with _BATCH_CACHE_LOCK:
+                _BATCH_SESSION_ACTIVE = False
+                _BATCH_APOD_CACHE = None
+                _BATCH_SEARCH_CACHE.clear()
+                _BATCH_ASSET_CACHE.clear()
+                _BATCH_SESSION_USED_IDS.clear()
+
+
+def _is_relevant_nasa_item(item: dict) -> bool:
+    data_list = item.get("data") or [{}]
+    meta = data_list[0] if isinstance(data_list[0], dict) else {}
+    text = f"{meta.get('title', '')} {meta.get('description', '')}".lower()
+    return not any(bad in text for bad in _NASA_JUNK_WORDS)
+
+
+def _score_nasa_item(item: dict, query_tokens: set[str]) -> float:
+    data_list = item.get("data") or [{}]
+    meta = data_list[0] if isinstance(data_list[0], dict) else {}
+    text = f"{meta.get('title', '')} {meta.get('description', '')}".lower()
+    media_type = str(meta.get("media_type", "")).lower()
+    words = set(re.findall(r"[a-z0-9]{3,}", text))
+    overlap = len(words & query_tokens)
+    video_bonus = 2.5 if media_type == "video" else 0.0
+    return video_bonus + overlap
+
+
 def fetch_nasa_apod_records(limit: int = 5) -> list[dict[str, str]]:
-    """Fetch recent NASA Astronomy Picture of the Day entries from science.nasa.gov."""
+    """Fetch recent NASA Astronomy Picture of the Day entries from science.nasa.gov (session-cached)."""
+    global _BATCH_APOD_CACHE
+    with _BATCH_CACHE_LOCK:
+        if _BATCH_SESSION_ACTIVE and _BATCH_APOD_CACHE is not None:
+            return list(_BATCH_APOD_CACHE[:limit])
+
     try:
         resp = safe_nasa_get(NASA_APOD_ENDPOINT, params={"page": 1, "per_page": limit})
         payload = resp.json()
@@ -218,11 +283,18 @@ def fetch_nasa_apod_records(limit: int = 5) -> list[dict[str, str]]:
                         "url": str(entry.get("url", "")),
                     }
                 )
+    with _BATCH_CACHE_LOCK:
+        if _BATCH_SESSION_ACTIVE:
+            _BATCH_APOD_CACHE = list(records)
     return records
 
 
 def _extract_nasa_asset_urls(nasa_id: str) -> tuple[str | None, str | None]:
     """Query /asset/{nasa_id} and pick best (~medium.mp4 / ~small.mp4) video or image URL."""
+    with _BATCH_CACHE_LOCK:
+        if _BATCH_SESSION_ACTIVE and nasa_id in _BATCH_ASSET_CACHE:
+            return _BATCH_ASSET_CACHE[nasa_id]
+
     asset_url = NASA_ASSET_ENDPOINT.format(nasa_id=quote(nasa_id, safe=""))
     try:
         resp = safe_nasa_get(asset_url)
@@ -256,7 +328,11 @@ def _extract_nasa_asset_urls(nasa_id: str) -> tuple[str | None, str | None]:
         (u for u in images if "~large.jpg" in u or "~medium.jpg" in u or "~orig." in u),
         images[0] if images else None,
     )
-    return best_video, best_image
+    result = (best_video, best_image)
+    with _BATCH_CACHE_LOCK:
+        if _BATCH_SESSION_ACTIVE:
+            _BATCH_ASSET_CACHE[nasa_id] = result
+    return result
 
 
 def _sanitize_token(name: str, fallback: str = "nasa_asset") -> str:
@@ -330,22 +406,25 @@ def _normalize_clip_vertical_1080x1920(
     clip_duration: float = 5.0,
     motion_index: int = 0,
 ) -> Path:
-    """Scale and crop a NASA video or image to 1080x1920@30fps with varied motion."""
+    """Scale and animate a NASA video or image to smooth supersampled 1080x1920@60fps."""
     ffmpeg_bin = utils.get_ffmpeg_binary() or "ffmpeg"
     ext = src_path.suffix.lower()
     work_dir = dst_mp4.parent
 
     if ext in (".jpg", ".jpeg", ".png"):
-        frames = max(30, int(round(clip_duration * 30)))
+        dur = max(3.0, min(float(clip_duration), 8.0))
+        frames = max(60, int(round(dur * 60)))
         motion_variant = motion_index % 4
+        # Supersample at 2160x3840 + sinusoidal ease-in-out (smooth, zero jitter)
+        ease = f"0.5*(1-cos(PI*on/{frames}))"
         if motion_variant == 0:
-            zp = f"zoompan=z='min(zoom+0.0015,1.20)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+            zp = f"zoompan=z='1.0+0.16*({ease})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
         elif motion_variant == 1:
-            zp = f"zoompan=z='if(lte(zoom,1.0),1.20,max(1.0,zoom-0.0015))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+            zp = f"zoompan=z='1.18-0.16*({ease})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
         elif motion_variant == 2:
-            zp = f"zoompan=z='1.12':x='min(iw-iw/zoom,on*1.4)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+            zp = f"zoompan=z='1.14':x='(iw-iw/zoom)*({ease})':y='(ih-ih/zoom)*(0.35+0.3*({ease}))':d={frames}:s=1080x1920:fps=60"
         else:
-            zp = f"zoompan=z='1.12':x='max(0,(iw-iw/zoom)-on*1.4)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+            zp = f"zoompan=z='1.14':x='(iw-iw/zoom)*(1-({ease}))':y='(ih-ih/zoom)*(0.65-0.3*({ease}))':d={frames}:s=1080x1920:fps=60"
 
         cmd = [
             ffmpeg_bin,
@@ -353,17 +432,21 @@ def _normalize_clip_vertical_1080x1920(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-loop",
+            "1",
             "-i",
             src_path.name,
             "-vf",
             (
-                "scale=1280:2276:force_original_aspect_ratio=increase,"
-                "crop=1280:2276,"
+                "scale=2160:3840:force_original_aspect_ratio=increase:flags=lanczos,"
+                "crop=2160:3840,"
                 f"{zp},"
-                "setsar=1"
+                "eq=contrast=1.03:saturation=1.05,setsar=1"
             ),
             "-t",
-            f"{clip_duration:.2f}",
+            f"{dur:.2f}",
+            "-r",
+            "60",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -383,9 +466,11 @@ def _normalize_clip_vertical_1080x1920(
             "-i",
             src_path.name,
             "-t",
-            f"{clip_duration:.2f}",
+            f"{float(clip_duration):.2f}",
             "-vf",
-            "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1",
+            "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,fps=60,setsar=1",
+            "-r",
+            "60",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -394,10 +479,31 @@ def _normalize_clip_vertical_1080x1920(
             dst_mp4.name,
         ]
 
-    res = subprocess.run(cmd, cwd=str(work_dir), shell=False, capture_output=True, text=True, timeout=120)
+    res = subprocess.run(cmd, cwd=str(work_dir), shell=False, capture_output=True, text=True, timeout=180)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg NASA clip normalization failed: {res.stderr.strip()}")
     return dst_mp4
+
+
+def _search_nasa_library_cached(query: str) -> list[dict]:
+    q_key = re.sub(r"\s+", " ", query).strip().lower()
+    with _BATCH_CACHE_LOCK:
+        if _BATCH_SESSION_ACTIVE and q_key in _BATCH_SEARCH_CACHE:
+            return list(_BATCH_SEARCH_CACHE[q_key])
+
+    resp = safe_nasa_get(
+        NASA_SEARCH_ENDPOINT,
+        params={"q": query, "media_type": "video,image", "page_size": 50},
+    )
+    try:
+        items = list(resp.json().get("collection", {}).get("items", []))
+    finally:
+        resp.close()
+
+    with _BATCH_CACHE_LOCK:
+        if _BATCH_SESSION_ACTIVE:
+            _BATCH_SEARCH_CACHE[q_key] = list(items)
+    return items
 
 
 def download_nasa_videos(
@@ -406,16 +512,28 @@ def download_nasa_videos(
     output_dir: str,
     audio_duration: float = 45.0,
     max_clip_duration: int = 6,
+    *,
+    needed_clips: int | None = None,
+    topic: str = "",
 ) -> list[str]:
-    """Search NASA Image & Video Library, skip previously used assets, and normalize to 1080x1920@30fps."""
+    """Search NASA Image & Video Library with topic-relevance scoring and normalize to 1080x1920@60fps."""
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
-    needed_clips = max(5, int((audio_duration or 45.0) // max(3, max_clip_duration)) + 1)
+    clip_sec = float(max(4, min(max_clip_duration, 6)))
+    target_clips = (
+        max(1, int(needed_clips))
+        if needed_clips is not None
+        else max(5, int((audio_duration or 45.0) // clip_sec) + 1)
+    )
 
     history_file = _used_nasa_history_path()
     persisted_list = _load_used_nasa_ids(history_file)
     previously_used: set[str] = set(persisted_list)
+    with _BATCH_CACHE_LOCK:
+        if _BATCH_SESSION_ACTIVE:
+            previously_used |= _BATCH_SESSION_USED_IDS
 
+    query_tokens = set(re.findall(r"[a-z0-9]{3,}", f"{topic} {' '.join(search_terms)}".lower()))
     clips: list[str] = []
     seen_ids: set[str] = set()
     deferred_reusable: list[tuple[str, dict]] = []
@@ -448,11 +566,14 @@ def download_nasa_videos(
             _normalize_clip_vertical_1080x1920(
                 downloaded,
                 norm_dest,
-                clip_duration=float(max(4, min(max_clip_duration, 6))),
+                clip_duration=clip_sec,
                 motion_index=len(clips),
             )
             clips.append(str(norm_dest))
             persisted_list.append(raw_id)
+            with _BATCH_CACHE_LOCK:
+                if _BATCH_SESSION_ACTIVE:
+                    _BATCH_SESSION_USED_IDS.add(raw_id)
             return True
         except Exception as exc:
             logger.warning(f"Skipping NASA asset {chosen_url}: {exc}")
@@ -462,22 +583,22 @@ def download_nasa_videos(
                 raw_dest.unlink(missing_ok=True)
 
     for query in _expand_queries(search_terms):
-        if len(clips) >= needed_clips:
+        if len(clips) >= target_clips:
             break
         try:
-            resp = safe_nasa_get(
-                NASA_SEARCH_ENDPOINT,
-                params={"q": query, "media_type": "video,image", "page_size": 25},
-            )
-            items = list(resp.json().get("collection", {}).get("items", []))
-            resp.close()
+            items = _search_nasa_library_cached(query)
         except Exception as exc:
             logger.warning(f"NASA search failed for '{query}': {exc}")
             continue
 
-        random.Random(f"{task_id}:{query}").shuffle(items)
-        for item in items:
-            if len(clips) >= needed_clips:
+        # Filter out non-visual diagrams/portraits and sort by topic relevance + video priority
+        filtered = [it for it in items if _is_relevant_nasa_item(it)] or items
+        rng = random.Random(f"{task_id}:{query}")
+        rng.shuffle(filtered)
+        filtered.sort(key=lambda it: _score_nasa_item(it, query_tokens), reverse=True)
+
+        for item in filtered:
+            if len(clips) >= target_clips:
                 break
             data_list = item.get("data") or [{}]
             raw_id = str(data_list[0].get("nasa_id", "")).strip()
@@ -490,7 +611,7 @@ def download_nasa_videos(
             _try_download_item(raw_id, item)
 
     for raw_id, item in deferred_reusable:
-        if len(clips) >= needed_clips:
+        if len(clips) >= target_clips:
             break
         _try_download_item(raw_id, item)
 

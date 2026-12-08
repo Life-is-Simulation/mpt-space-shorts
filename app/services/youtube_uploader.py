@@ -114,9 +114,10 @@ def upload_daily_batch(
     state_dir: Path,
     start_offset_hours: int = 1,
     stagger_hours: int = 4,
+    force: bool = False,
 ) -> list[dict]:
-    """Schedule 5 daily Shorts staggered 4 hours apart in UTC when UPLOAD_TO_YOUTUBE=true."""
-    if not is_youtube_upload_enabled():
+    """Schedule daily Shorts staggered 4 hours apart in UTC when UPLOAD_TO_YOUTUBE=true or forced."""
+    if not force and not is_youtube_upload_enabled():
         logger.info("UPLOAD_TO_YOUTUBE=false -> Skipping YouTube upload (dry/local mode).")
         return batch_items
 

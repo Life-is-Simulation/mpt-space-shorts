@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import os
 import re
 import subprocess
@@ -83,19 +84,21 @@ def build_styled_scene_prompt(
     visual_style: str = "Photorealistic IMAX Deep Space VFX",
     style_bible: str = "",
 ) -> str:
-    """Combine style_bible (fixed lighting/lens/palette) with scene action uniformly."""
+    """Combine style_bible (fixed lighting/lens/palette) with scene action once without truncation bloat."""
     cleaned_scene = re.sub(r"\s+", " ", scene_prompt).strip()
     cleaned_bible = re.sub(r"\s+", " ", style_bible).strip()
-    if cleaned_bible:
-        base = f"{cleaned_bible}. {cleaned_scene}. {cleaned_bible}"
+    if cleaned_bible and cleaned_bible.lower() in cleaned_scene.lower():
+        base = cleaned_scene
+    elif cleaned_bible:
+        base = f"{cleaned_bible} | {cleaned_scene}"
     elif "3d anime" in visual_style.lower() or "cel-shaded" in visual_style.lower():
         base = (
-            f"High-Budget 3D Anime UE5 Cel-Shaded PBR. {cleaned_scene}. "
+            f"High-Budget 3D Anime UE5 Cel-Shaded PBR | {cleaned_scene} | "
             "Fixed 50mm virtual lens, Lumen volumetric lighting, deep cosmic palette"
         )
     else:
         base = (
-            f"Photorealistic IMAX Deep Space VFX. {cleaned_scene}. "
+            f"Photorealistic IMAX Deep Space VFX | {cleaned_scene} | "
             "35mm anamorphic IMAX lens, crisp astronomical lighting, physically accurate detail"
         )
     return f"{base}, vertical 9:16 portrait composition, no text, no watermarks"
@@ -255,25 +258,8 @@ def animate_scene_image(
     fitted_png = _fit_and_save_portrait_png(image_bytes, safe_mp4.with_suffix(".png"), allowed_root)
 
     dur = max(3, min(int(clip_duration), 8))
-    frames = dur * 60
-    variant = motion_index % 4
-    if variant == 0:
-        zp = f"zoompan=z='min(zoom+0.0008,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
-    elif variant == 1:
-        zp = f"zoompan=z='if(lte(zoom,1.0),1.18,max(1.0,zoom-0.0008))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
-    elif variant == 2:
-        zp = f"zoompan=z='1.12':x='min(iw-iw/zoom,on*0.7)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
-    else:
-        zp = f"zoompan=z='1.12':x='max(0,(iw-iw/zoom)-on*0.7)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=60"
-
-    shake_crop = (
-        "scale=1120:1992,crop=1080:1920:x='20+6*sin(t*4.5)':y='36+6*cos(t*3.7)',"
-        if camera_shake
-        else ""
-    )
-    vf = (
-        "scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,"
-        f"{zp},{shake_crop}eq=contrast=1.03:saturation=1.06,setsar=1"
+    vf = sd_cpp_provider.build_smooth_ken_burns_vf(
+        dur, motion_index=motion_index, camera_shake=camera_shake
     )
     try:
         sd_cpp_provider.run_ffmpeg_with_nvenc_fallback(
@@ -281,7 +267,7 @@ def animate_scene_image(
             vf_or_filter=["-vf", vf],
             output_args=["-t", f"{dur:.2f}", "-r", "60", "-an", safe_mp4.name],
             cwd=safe_mp4.parent,
-            timeout=120,
+            timeout=150,
         )
         return safe_mp4
     finally:
@@ -319,8 +305,10 @@ def _generate_cloud_scene_clips(
     use_wan_i2v: bool = False,
 ) -> list[str]:
     ai_clips: list[str] = []
-    wan_budget = max(0, min(6, int(os.getenv("SD_CPP_WAN_CLIPS_PER_SHORT", "2")))) if use_wan_i2v else 0
-    for idx, styled_prompt in enumerate(prompts[:6], start=1):
+    target_prompts = prompts[:10]
+    wan_budget = max(0, min(10, int(os.getenv("SD_CPP_WAN_CLIPS_PER_SHORT", "2")))) if use_wan_i2v else 0
+    hero_slots = sd_cpp_provider._select_hero_indices(len(target_prompts), wan_budget) if wan_budget else set()
+    for idx, styled_prompt in enumerate(target_prompts, start=1):
         try:
             if backend == "cloudflare_flux":
                 try:
@@ -350,7 +338,7 @@ def _generate_cloud_scene_clips(
                 break
 
             dest_mp4 = out_root / f"ai_{backend}_{idx:02d}_{uuid.uuid4().hex[:6]}.mp4"
-            if idx <= wan_budget:
+            if idx in hero_slots:
                 init_png = out_root / f"wan_kf_{idx:02d}_{uuid.uuid4().hex[:6]}.png"
                 try:
                     safe_kf = _save_wan_init_png(img_bytes, init_png, out_root)
@@ -420,8 +408,8 @@ def download_visual_materials(
     task_id: str,
     search_terms: list[str],
     output_dir: str,
-    audio_duration: float = 45.0,
-    max_clip_duration: int = 6,
+    audio_duration: float = 80.0,
+    max_clip_duration: int = 5,
     visual_mode: str | None = None,
     scene_prompts: list[str] | None = None,
     visual_style: str = "Photorealistic IMAX Deep Space VFX",
@@ -429,11 +417,12 @@ def download_visual_materials(
     base_seed: int = 42000,
     camera_shake: bool = False,
     prefer_ai_only: bool = False,
+    topic: str = "",
 ) -> VisualBatchResult:
     """
-    Orchestrate visuals for VISUAL_MODE:
-    - hybrid (default): AI-first creative scenes (sd_cpp_local or cloudflare_flux) + optional fresh NASA clips
-    - ai_first: custom AI scenes only (uses NASA only as a fallback if < 4 AI scenes succeed)
+    Orchestrate visuals for VISUAL_MODE across full audio duration (targeting ~80s without frozen tails):
+    - hybrid (default): distinct AI scenes (sd_cpp_local or cloudflare_flux/Wan2.2) + topic-matched NASA clips
+    - ai_first: custom AI scenes first + NASA fill for remaining runtime beats
     - local_only: 100% offline (sd_cpp_local + cached local assets)
     - nasa_only: public-domain NASA footage only
     """
@@ -442,13 +431,14 @@ def download_visual_materials(
     out_root.mkdir(parents=True, exist_ok=True)
     raw_prompts = [p for p in (scene_prompts or []) if isinstance(p, str) and p.strip()]
     if not raw_prompts:
-        raw_prompts = [str(t) for t in search_terms[:6]] or ["deep space nebula cosmic evolution"]
+        raw_prompts = [str(t) for t in search_terms[:8]] or ["deep space nebula cosmic evolution"]
 
     styled_prompts = [
         build_styled_scene_prompt(p, visual_style=visual_style, style_bible=style_bible)
-        for p in raw_prompts[:6]
+        for p in raw_prompts[:10]
     ]
     clip_sec = max(4, min(int(max_clip_duration), 6))
+    needed_total = max(6, math.ceil((float(audio_duration or 45.0) + 1.5) / max(3.5, clip_sec - 0.30)))
 
     if mode == "nano_banana_paid" and os.getenv("ENABLE_NANO_BANANA_PAID", "false").strip().lower() != "true":
         logger.info("nano_banana_paid is paid-only and disabled by default; falling back to NASA footage.")
@@ -534,7 +524,7 @@ def download_visual_materials(
             )
 
     if mode == "local_only":
-        cached = _load_cached_local_clips(out_root) if len(ai_clips) < 5 else []
+        cached = _load_cached_local_clips(out_root) if len(ai_clips) < needed_total else []
         merged = _interleave_clips(ai_clips, cached) if ai_clips and cached else (ai_clips or cached)
         label = "sd_cpp_local" if ai_clips else ("local_cache" if cached else "local_only_empty")
         return VisualBatchResult(
@@ -544,27 +534,59 @@ def download_visual_materials(
             provider_used=label,
         )
 
+    remaining_for_duration = max(0, needed_total - len(ai_clips))
     if mode == "nasa_only":
         need_nasa = True
-    elif mode == "ai_first" or (prefer_ai_only and len(ai_clips) >= 4):
-        need_nasa = len(ai_clips) < 4
-    elif mode == "hybrid":
-        need_nasa = len(ai_clips) < 5
+        nasa_needed = needed_total
+    elif mode == "ai_first" or prefer_ai_only:
+        need_nasa = remaining_for_duration > 0
+        nasa_needed = max(2, remaining_for_duration) if remaining_for_duration > 0 else 0
     else:
-        need_nasa = len(ai_clips) < 3
+        # Always include fresh topic-matched NASA footage to reach full 80s runtime without frozen tails
+        need_nasa = True
+        nasa_needed = max(4, remaining_for_duration)
 
     nasa_clips: list[str] = []
     if need_nasa:
-        target_dur = max(10.0, audio_duration * 0.35) if (mode == "hybrid" and ai_clips) else audio_duration
+        target_dur = float(nasa_needed * clip_sec) if ai_clips else float(audio_duration)
         nasa_clips = nasa_provider.download_nasa_videos(
             task_id=task_id,
             search_terms=search_terms,
             output_dir=str(out_root),
             audio_duration=target_dur,
             max_clip_duration=clip_sec,
+            needed_clips=nasa_needed,
+            topic=topic,
         )
 
+    # Top up with distinct local FLUX camera-angle variants if NASA fell short of target runtime
+    total_have = len(ai_clips) + len(nasa_clips)
+    if total_have < needed_total and sd_cpp_provider.resolve_preset_model_path("flux_image") is not None and mode != "nasa_only":
+        shortfall = needed_total - total_have
+        extra_prompts = [
+            f"{styled_prompts[i % len(styled_prompts)]}, alternate telephoto angle, deep space motion"
+            for i in range(shortfall)
+        ]
+        for j, extra_p in enumerate(extra_prompts, start=len(ai_clips) + 1):
+            try:
+                extra_mp4 = out_root / f"ai_fill_{j:02d}_{uuid.uuid4().hex[:6]}.mp4"
+                rendered = sd_cpp_provider.generate_scene_with_sd_cpp(
+                    prompt=extra_p,
+                    dest_mp4=extra_mp4,
+                    allowed_root=out_root,
+                    clip_duration=clip_sec,
+                    seed=base_seed + 900 + j,
+                    camera_shake=camera_shake,
+                    motion_index=j - 1,
+                    prefer_wan=False,
+                )
+                ai_clips.append(str(rendered))
+            except Exception as exc:
+                logger.warning(redact_secrets(f"Visual fill scene {j} skipped: {exc}"))
+                break
+
     merged = _interleave_clips(ai_clips, nasa_clips) if ai_clips and nasa_clips else (ai_clips or nasa_clips)
+    merged = merged[:needed_total] if len(merged) > needed_total else merged
     provider_label = (
         f"hybrid:{ai_backend}+nasa"
         if ai_clips and nasa_clips
