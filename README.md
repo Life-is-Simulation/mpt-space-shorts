@@ -1,8 +1,13 @@
 <div align="center">
 
-# 🌌 Space Shorts Automation Engine (`mpt-space-shorts`)
+# 🌌 SPACE SHORTS AUTOMATION ENGINE
+### *`mpt-space-shorts` · $0/Month Hardened AI Video Pipeline*
 
-**A $0/month, security-hardened, YouTube-monetization-compliant daily pipeline that scripts, voices, animates, renders, and schedules 5 faceless Space & Astrophysics Shorts every day.**
+<marquee behavior="scroll" direction="left" scrollamount="6">
+  🚀 5 DAILY SHORTS &nbsp;•&nbsp; 🛰️ NASA APOD FACT-GROUNDING &nbsp;•&nbsp; 🎙️ KOKORO-82M APACHE-2.0 TTS &nbsp;•&nbsp; 🎨 FLUX.1-SCHNELL + NASA HYBRID VISUALS &nbsp;•&nbsp; 🛡️ NON-ROOT UID 1000 HARDENED DOCKER &nbsp;•&nbsp; 📈 STAGGERED YOUTUBE SHORTS SCHEDULING
+</marquee>
+
+<br/>
 
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Docker Hardened](https://img.shields.io/badge/Docker-Hardened%20UID%201000-2496ED?style=for-the-badge&logo=docker&logoColor=white)](./Dockerfile)
@@ -10,35 +15,37 @@
 [![stable-diffusion.cpp](https://img.shields.io/badge/Visuals-stable--diffusion.cpp%20%2B%20NASA-7C3AED?style=for-the-badge)](https://github.com/leejet/stable-diffusion.cpp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](./LICENSE)
 
+<p>
+  <a href="#-what-it-does">Pipeline</a> •
+  <a href="#-security--hardening-highlights">Security</a> •
+  <a href="#-one-click-installation">Quick Start</a> •
+  <a href="#-troubleshooting">Troubleshooting</a> •
+  <a href="#-acknowledgments--special-thanks">Credits</a>
+</p>
+
 </div>
 
 ---
 
 ## ✨ What It Does
 
-Built on top of a security-hardened fork of **MoneyPrinterTurbo `v1.3.11`**, this engine runs an end-to-end daily production workflow:
+Built on top of a security-hardened fork of **MoneyPrinterTurbo `v1.3.11`**, this engine runs an end-to-end daily production workflow that scripts, voices, animates, renders, and schedules **5 faceless Space & Astrophysics Shorts** every day:
 
-1. **Fact-Grounded Daily Scripting (4 Real Science + 1 Hard Sci-Fi):**
-   - Fetches real astronomical records from **NASA APOD**.
-   - Generates 5 unique, non-repetitive Shorts using **Groq** (`openai/gpt-oss-120b` -> `openai/gpt-oss-20b`), with automatic **Gemini Flash** fallback (explicit `GEMINI_USE_VERTEXAI` routing for `AQ.` keys) and optional offline **Ollama** support.
-   - Deduplicates topics against `state/topic_history.json` so you never trigger YouTube's Repetitive Content policy.
-2. **Monetization-Safe Local Audio & Captions:**
-   - Synthesizes narration locally on CPU using **Kokoro-82M** (Apache-2.0 — zero `edge-tts` commercial licensing risk).
-   - Generates word-accurate ASS subtitles via **faster-whisper** (`base.en`, `int8`).
-3. **Hybrid Visual Engine (`VISUAL_MODE=hybrid`):**
-   - Blends real public-domain **NASA Image & Video Library** footage with AI-imagined 9:16 cosmic VFX and 3D anime scenes via **local `stable-diffusion.cpp`** (`.gguf` / `.safetensors` only) and free **Cloudflare Workers AI** (`@cf/black-forest-labs/flux-1-schnell`) animated with Ken Burns zoom & camera shake.
-4. **Auto-SEO & Staggered YouTube Shorts Scheduling:**
-   - Generates curiosity-gap titles, keyword-rich descriptions with NASA attribution & hashtags, and 12–15 tags.
-   - Uploads private scheduled Shorts staggered **4 hours apart** in UTC, automatically sets `containsSyntheticMedia`, and supports `--catchup` to recover missed days without scheduling collisions.
+| Stage | Engine / Provider | What Happens |
+| :--- | :--- | :--- |
+| **1. Fact-Grounded Scripting** | **NASA APOD** + **Groq** (`gpt-oss-120b` → `20b`) / **Gemini Flash** / **Ollama** | Generates 4 Real Science + 1 Hard Sci-Fi Short, deduplicated against `state/topic_history.json` |
+| **2. Commercial-Safe Audio** | **Kokoro-82M** (Apache-2.0) + **faster-whisper** (`base.en`, `int8`) | Local CPU neural TTS (zero `edge-tts` licensing risk) + word-accurate ASS subtitles |
+| **3. Hybrid Visuals** | **stable-diffusion.cpp** (`.gguf` / `.safetensors`) + **Cloudflare FLUX** + **NASA** | Blends real public-domain NASA footage with 9:16 AI cosmic VFX & Ken Burns motion |
+| **4. Auto-SEO & Scheduling** | **YouTube Data API v3** (`containsSyntheticMedia`) | Curiosity-gap titles, NASA-attributed descriptions, 12–15 tags, staggered **4h UTC** uploads + `--catchup` |
 
 ```mermaid
 flowchart LR
-    A["NASA APOD + Topic History"] --> B["Groq / Gemini Flash (Pydantic JSON)"]
-    B --> C["Kokoro-82M TTS + faster-whisper ASS"]
-    B --> D["Hybrid Visuals: sd_cpp_local / Cloudflare FLUX + NASA"]
-    C --> E["FFmpeg 9:16 Assembly + CC0 SFX"]
+    A["🛰️ NASA APOD + Topic History"] --> B["🤖 Groq / Gemini Flash / Ollama"]
+    B --> C["🎙️ Kokoro-82M TTS + faster-whisper ASS"]
+    B --> D["🎨 sd_cpp_local / Cloudflare FLUX + NASA"]
+    C --> E["🎬 FFmpeg 9:16 Assembly + CC0 SFX"]
     D --> E
-    E --> F["Local Dump + Staggered YouTube Uploader"]
+    E --> F["📺 Local Dump + Staggered YouTube Uploader"]
 ```
 
 ---
@@ -54,6 +61,9 @@ Every container and service is locked down (see [PATCHES.md](./PATCHES.md) for f
 ---
 
 ## 🚀 One-Click Installation
+
+<details open>
+<summary><b>Windows &amp; Linux / macOS Setup</b></summary>
 
 ### Windows
 ```powershell
@@ -72,6 +82,8 @@ chmod +x install.sh && ./install.sh
 Then open `.env` and add your free `GROQ_API_KEY` (and optional `GEMINI_API_KEY` / `CLOUDFLARE_API_TOKEN`), and double-click `Run_Daily_Batch.bat` (or `docker compose run --rm --service-ports batch-runner`).
 *(Never commit `.env`, `config.toml`, `state/`, or `storage/` — all are ignored in `.gitignore`.)*
 
+</details>
+
 ### Manual Commands
 
 1. **Dry-run check (no rendering/uploading):**
@@ -89,7 +101,10 @@ Then open `.env` and add your free `GROQ_API_KEY` (and optional `GEMINI_API_KEY`
 
 ---
 
-## ⚠️ Few Problems You Could Face While Getting This to Run
+## ⚠️ Troubleshooting
+
+<details>
+<summary><b>Common Issues &amp; Quick Fixes</b></summary>
 
 1. **Groq returns `HTTP 403: Access denied. Please check your network settings.`:**
    - **Cause:** Groq's WAF blocks certain VPNs, proxies, or datacenter/regional IPs.
@@ -105,10 +120,12 @@ Then open `.env` and add your free `GROQ_API_KEY` (and optional `GEMINI_API_KEY`
    - **Fix:** Keep `models/` listed in `.dockerignore` — weights are mounted read-only at runtime via `./models:/MoneyPrinterTurbo/models:ro`.
 5. **YouTube OAuth fails or says `Access blocked` on `localhost:8081`:**
    - **Cause:** Unverified Google Cloud OAuth apps reject sign-ins unless your channel email is added as a Test User, or port `8081` wasn't published.
-   - **Fix:** Add your YouTube Google account under **OAuth consent screen -> Test users** in Google Cloud Console, and run with `--service-ports` on the first run.
+   - **Fix:** Add your YouTube Google account under **OAuth consent screen → Test users** in Google Cloud Console, and run with `--service-ports` on the first run.
 6. **Scheduled Windows automation denied `docker compose` in sandbox:**
    - **Cause:** Windows Docker Desktop requires access to `\\.\pipe\docker_engine`, which sandboxed agents cannot invoke unattended.
    - **Fix:** Schedule `Run_Daily_Batch_Scheduled.bat` (`--catchup`) directly via **Windows Task Scheduler**.
+
+</details>
 
 ---
 
@@ -135,3 +152,11 @@ If this project saved you time or helped launch your automated channel, consider
 | **Ethereum (ETH)** | ![ETH](https://img.shields.io/badge/ETH-Ethereum-3C3C3D?style=for-the-badge&logo=ethereum&logoColor=white) | `<YOUR_ETH_ADDRESS>` | <details><summary>Show QR</summary><img src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=ethereum:<YOUR_ETH_ADDRESS>" alt="ETH QR" /></details> |
 | **Monero (XMR)** | ![XMR](https://img.shields.io/badge/XMR-Monero-FF6600?style=for-the-badge&logo=monero&logoColor=white) | `<YOUR_XMR_ADDRESS>` | <details><summary>Show QR</summary><img src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=monero:<YOUR_XMR_ADDRESS>" alt="XMR QR" /></details> |
 | **Bitcoin (BTC)** | ![BTC](https://img.shields.io/badge/BTC-Bitcoin-F7931A?style=for-the-badge&logo=bitcoin&logoColor=white) | `<YOUR_BTC_ADDRESS>` | <details><summary>Show QR</summary><img src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=bitcoin:<YOUR_BTC_ADDRESS>" alt="BTC QR" /></details> |
+
+<br/>
+
+<div align="center">
+  <marquee behavior="alternate" direction="left" scrollamount="3" width="60%">
+    ✨ $0/Month · Security-Hardened · Monetization-Compliant Space Shorts ✨
+  </marquee>
+</div>
